@@ -23,7 +23,7 @@ pub async fn start_gossip(
 
     let config = ChitchatConfig {
         chitchat_id,
-        cluster_id: "clawgate".to_string(),
+        cluster_id: "via-porta".to_string(),
         gossip_interval: Duration::from_secs(1),
         listen_addr,
         seed_nodes,

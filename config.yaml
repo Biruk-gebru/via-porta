@@ -61,4 +61,4 @@ tls:
 
 etcd:                                                                                                                        
   endpoint: "http://localhost:2379"                                                                                          
-  key: "/clawgate/backends"
+  key: "/via-porta/backends"

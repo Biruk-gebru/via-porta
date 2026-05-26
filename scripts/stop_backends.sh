@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PIDFILE="/tmp/clawgate_backends.pids"
+PIDFILE="/tmp/via_porta_backends.pids"
 
 if [ ! -f "$PIDFILE" ]; then
   echo "No PID file found at $PIDFILE"

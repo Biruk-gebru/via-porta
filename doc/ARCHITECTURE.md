@@ -1,8 +1,8 @@
-# ClawGate Architecture
+# via-porta Architecture
 
 ## Overview
 
-ClawGate is a reverse proxy that sits between clients and backend servers. Incoming requests flow through a middleware stack (rate limiting, auth, IP filtering, request ID injection), get matched to a route, and are forwarded to a healthy backend. A TUI dashboard renders real-time stats on the main thread while Axum serves requests in the background.
+via-porta is a reverse proxy that sits between clients and backend servers. Incoming requests flow through a middleware stack (rate limiting, auth, IP filtering, request ID injection), get matched to a route, and are forwarded to a healthy backend. A TUI dashboard renders real-time stats on the main thread while Axum serves requests in the background.
 
 ```
                   config.yaml ──(inotify)──> Config Watcher ──> mpsc channel
@@ -155,7 +155,7 @@ tls:
   key_path: "./key.pem"
 ```
 
-When TLS is configured, ClawGate binds with rustls on port 3000. Cert files are polled every 5 seconds and reloaded automatically on change. Generate test certs with:
+When TLS is configured, via-porta binds with rustls on port 3000. Cert files are polled every 5 seconds and reloaded automatically on change. Generate test certs with:
 
 ```bash
 openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=localhost"
@@ -209,14 +209,14 @@ admin:
 
 ## Persistence
 
-Backend stats (request_count, error_count, failed_count, circuit_state) are saved to `clawgate_state.db` (SQLite) when the TUI exits and restored on startup.
+Backend stats (request_count, error_count, failed_count, circuit_state) are saved to `via_porta_state.db` (SQLite) when the TUI exits and restored on startup.
 
 ## Centralised Config (etcd)
 
 ```yaml
 etcd:
   endpoint: "http://localhost:2379"
-  key: "/clawgate/backends"
+  key: "/via-porta/backends"
 ```
 
 Watches the etcd key for changes and hot-reloads backends. Falls back gracefully to local YAML if etcd is unreachable. The value in etcd should be a YAML backend list:
@@ -234,7 +234,7 @@ gossip:
   seed_nodes: ["127.0.0.1:7947"]
 ```
 
-Uses the chitchat crate (Raft-style gossip over UDP) to share backend health state across ClawGate instances. If any peer reports a backend as unhealthy, the local instance marks it unhealthy too (pessimistic merge).
+Uses the chitchat crate (Raft-style gossip over UDP) to share backend health state across via-porta instances. If any peer reports a backend as unhealthy, the local instance marks it unhealthy too (pessimistic merge).
 
 To test with two instances, use separate config files with different gossip ports and point each instance's seed_nodes at the other.
 

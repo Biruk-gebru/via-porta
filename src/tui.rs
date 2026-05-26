@@ -178,12 +178,12 @@ fn render(frame: &mut Frame, dashboard: &SharedDashboard) {
     let blocked_label = if blocked > 0 { format!("  |  Blocked: {}", blocked) } else { String::new() };
     let title_text = if dash.status_msg.is_empty() {
         format!(
-            " 🦀 ClawGate  |  Backends: {}  |  Req: {}{}  |{}",
+            " via-porta  |  Backends: {}  |  Req: {}{}  |{}",
             dash.backends.len(), dash.total_request, blocked_label, tabs_label,
         )
     } else {
         format!(
-            " 🦀 ClawGate  |  Req: {}{}  |  {}  |{}",
+            " via-porta  |  Req: {}{}  |  {}  |{}",
             dash.total_request, blocked_label, dash.status_msg, tabs_label,
         )
     };

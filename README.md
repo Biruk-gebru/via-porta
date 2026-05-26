@@ -1,10 +1,10 @@
-# ClawGate
+# via-porta
 
 A reverse proxy and API gateway built in Rust with a live terminal dashboard.
 
-ClawGate routes HTTP traffic across backend servers with health-aware load balancing, JWT authentication, canary deployments, and real-time observability through a TUI.
+via-porta routes HTTP traffic across backend servers with health-aware load balancing, JWT authentication, canary deployments, and real-time observability through a TUI.
 
-![ClawGate TUI Dashboard](doc/clawgate3.png)
+![via-porta TUI Dashboard](doc/via-porta3.png)
 
 ## Features
 
@@ -24,8 +24,8 @@ ClawGate routes HTTP traffic across backend servers with health-aware load balan
 ## Quick Start
 
 ```bash
-git clone https://github.com/Biruk-gebru/clawGate.git
-cd clawGate/clawgate
+git clone https://github.com/Biruk-gebru/via-porta.git
+cd via-porta
 
 # Start test backends
 ./scripts/backends.sh 4000,4001,4002
@@ -33,7 +33,7 @@ cd clawGate/clawgate
 # Generate a JWT token
 ./scripts/gen_jwt.sh
 
-# Run ClawGate
+# Run via-porta
 cargo run
 
 # Send a request (use the token from gen_jwt.sh)

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PORTS="${1:-4000,4001,4002,4003}"
-PIDFILE="/tmp/clawgate_backends.pids"
+PIDFILE="/tmp/via_porta_backends.pids"
 
 IFS=',' read -ra PORT_LIST <<< "$PORTS"
 
