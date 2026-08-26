@@ -3,6 +3,8 @@ use axum::extract::Request as AxumRequest;
 use axum::http::StatusCode;
 use axum::body::Body;
 use axum::extract::State;
+use axum::extract::ConnectInfo;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Instant;
@@ -66,23 +68,32 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Body too large").into_response(),
     };
 
-    let client_ip = headers
+    // Prefer the left-most X-Forwarded-For entry; fall back to the real peer
+    // address so IP rules and rate limits still apply to direct connections.
+    let client_ip_addr = headers
         .get("X-Forwarded-For")
         .and_then(|e| e.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+        .and_then(|e| e.split(',').next())
+        .map(str::trim)
+        .and_then(|e| e.parse::<IpAddr>().ok())
+        .or_else(|| {
+            parts.extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip())
+        });
+    let client_ip = client_ip_addr.map(|ip| ip.to_string()).unwrap_or_default();
 
     if let Some(ip_rules) = &route.ip_rules {
-        if let Ok(ip) = client_ip.parse::<std::net::IpAddr>() {
+        if let Some(ip) = client_ip_addr {
             if !ip_rules.is_allowed(ip) {
                 return (StatusCode::FORBIDDEN, "IP address not allowed").into_response();
             }
         }
     }
 
-    // Per-IP rate limit (fails open if client_ip isn't parseable)
+    // Per-IP rate limit
     if let Some(limiter) = &state.rate_limiter {
-        if let Ok(ip_addr) = client_ip.parse::<std::net::IpAddr>() {
+        if let Some(ip_addr) = client_ip_addr {
             if !limiter.check_and_record(ip_addr) {
                 return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
             }
