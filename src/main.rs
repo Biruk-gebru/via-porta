@@ -311,10 +311,11 @@ async fn main() {
         .layer(from_fn(move |req, next| {
             require_auth(req, next, Arc::clone(&auth_cfg))
         }))
-        .layer(ServiceBuilder::new()
-            .layer(HandleErrorLayer::new(|_: BoxError| async {StatusCode::SERVICE_UNAVAILABLE}))
-            .layer(BufferLayer::new(1024))
-            .layer(RateLimitLayer::new(100, Duration::from_secs(1))))
+        // WHY REDANDAT?
+        // .layer(ServiceBuilder::new()
+        //     .layer(HandleErrorLayer::new(|_: BoxError| async {StatusCode::SERVICE_UNAVAILABLE}))
+        //     .layer(BufferLayer::new(1024))
+        //     .layer(RateLimitLayer::new(100, Duration::from_secs(1))))
         .layer(TraceLayer::new_for_http());
 
     let record_handle = metrics_exporter_prometheus::PrometheusBuilder::new().install_recorder().expect("Failed to install Prometheus recorder");
