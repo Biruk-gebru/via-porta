@@ -354,40 +354,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clawgate"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "axum",
- "axum-server",
- "chitchat",
- "chrono",
- "crossterm",
- "dashmap",
- "etcd-client",
- "ipnetwork",
- "jsonwebtoken",
- "metrics",
- "metrics-exporter-prometheus",
- "notify",
- "rand 0.10.0",
- "ratatui",
- "reqwest",
- "rustc-hash",
- "serde",
- "serde_json",
- "serde_yaml",
- "sqlx",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "cmake"
 version = "0.1.57"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4184,6 +4150,40 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "via-porta"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "axum-server",
+ "chitchat",
+ "chrono",
+ "crossterm",
+ "dashmap",
+ "etcd-client",
+ "ipnetwork",
+ "jsonwebtoken",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "notify",
+ "rand 0.10.0",
+ "ratatui",
+ "reqwest",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sqlx",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "vtparse"
