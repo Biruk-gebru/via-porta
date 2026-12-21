@@ -10,8 +10,7 @@ use crate::rate_limiter::RateLimiter;
 use crate::config::LogRecord;
 use crate::middleware::ip_rules::IpRules;
 
-use rustc_hash::FxHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// A backend can take traffic unless it is disabled, unhealthy, or its circuit is open.
 /// Backends the dashboard doesn't know about are never health-checked, so they count as available.
@@ -76,11 +75,18 @@ impl RouteState {
                     })
                     .map(|url| url.to_string())
             }
+            // Rendezvous hashing: score every backend against the client and take the
+            // highest. When a backend drops out, only the clients it was winning move.
             BalancingMode::IpHash => {
-                let mut hasher = FxHasher::default();
-                client_ip.hash(&mut hasher);
-                let index = (hasher.finish() as usize) % healthy_backends.len();
-                Some(healthy_backends[index].clone())
+                healthy_backends
+                    .iter()
+                    .max_by_key(|url| {
+                        let mut hasher = DefaultHasher::new();
+                        client_ip.hash(&mut hasher);
+                        url.hash(&mut hasher);
+                        hasher.finish()
+                    })
+                    .map(|url| url.to_string())
             }
         }
     }
@@ -223,5 +229,50 @@ mod tests {
         let down = || CircuitState::Open { tripped_at: Instant::now() };
         let r = route(vec![backend(STABLE, down()), backend(CANARY, down())]);
         assert_eq!(r.next_split_backend(&split(), last_slot), None);
+    }
+
+    const A: &str = "http://127.0.0.1:4000";
+    const B: &str = "http://127.0.0.1:4001";
+    const C: &str = "http://127.0.0.1:4002";
+
+    fn ip_hash_route(states: [CircuitState; 3]) -> RouteState {
+        let [a, b, c] = states;
+        let r = route(vec![backend(A, a), backend(B, b), backend(C, c)]);
+        *r.backends.write().unwrap() = vec![A.to_string(), B.to_string(), C.to_string()];
+        r
+    }
+
+    fn client_ips() -> Vec<String> {
+        (0..3000).map(|i| format!("10.0.{}.{}", i / 256, i % 256)).collect()
+    }
+
+    #[test]
+    fn ip_hash_sends_the_same_client_to_the_same_backend() {
+        let r = ip_hash_route([CircuitState::Closed, CircuitState::Closed, CircuitState::Closed]);
+        for ip in client_ips().iter().take(50) {
+            assert_eq!(r.next_backend(ip, BalancingMode::IpHash), r.next_backend(ip, BalancingMode::IpHash));
+        }
+    }
+
+    #[test]
+    fn ip_hash_spreads_clients_across_backends() {
+        let r = ip_hash_route([CircuitState::Closed, CircuitState::Closed, CircuitState::Closed]);
+        let ips = client_ips();
+        for url in [A, B, C] {
+            let share = ips.iter().filter(|ip| r.next_backend(ip, BalancingMode::IpHash).as_deref() == Some(url)).count();
+            assert!(share > ips.len() / 4, "{url} got only {share} of {} clients", ips.len());
+        }
+    }
+
+    #[test]
+    fn ip_hash_only_moves_the_clients_of_a_backend_that_dies() {
+        let up = ip_hash_route([CircuitState::Closed, CircuitState::Closed, CircuitState::Closed]);
+        let c_down = ip_hash_route([CircuitState::Closed, CircuitState::Closed, CircuitState::Open { tripped_at: Instant::now() }]);
+        let ips = client_ips();
+        let moved = ips.iter().filter(|ip| {
+            let before = up.next_backend(ip, BalancingMode::IpHash).unwrap();
+            before != C && c_down.next_backend(ip, BalancingMode::IpHash).unwrap() != before
+        }).count();
+        assert_eq!(moved, 0, "{moved} of {} clients on a live backend were moved", ips.len());
     }
 }
