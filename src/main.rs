@@ -217,7 +217,7 @@ async fn main() {
     }
 
     // Background task: hot-swaps backend lists when config changes
-    let backends_for_updater = Arc::clone(&state.routes[0].backends);
+    let backends_for_updater = Arc::clone(&backends_lock);
     let dashboard_for_updater = Arc::clone(&dashboard);
     let balancing_mode_for_updater = config_data.balancing;
     tokio::spawn(async move {
