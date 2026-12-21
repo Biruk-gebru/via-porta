@@ -108,24 +108,10 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
     // Traffic splitting: weighted random group selection if split is configured,
     // otherwise standard load balancing.
     let available_backend: String = if let Some(split_groups) = &route.config.split {
-        let total_weight: u32 = split_groups.iter().map(|g| g.weight).sum();
-        if total_weight == 0 {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Split weights sum to zero").into_response();
+        match route.next_split_backend(split_groups, |total| rand::rng().random_range(0..total)) {
+            Some(b) => b,
+            None => return (StatusCode::SERVICE_UNAVAILABLE, "No healthy backends available").into_response(),
         }
-
-        let roll: u32 = rand::rng().random_range(0..total_weight);
-        let mut cumulative = 0u32;
-        let chosen_group = match split_groups.iter().find(|g| {
-            cumulative += g.weight;
-            roll < cumulative
-        }) {
-            Some(g) => g,
-            None => return (StatusCode::INTERNAL_SERVER_ERROR, "Split weight mismatch").into_response(),
-        };
-
-        let idx = route.counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % chosen_group.backends.len();
-        chosen_group.backends[idx].clone()
     } else {
         match route.next_backend(&client_ip, state.balancing) {
             Some(b) => b,
