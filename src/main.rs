@@ -149,7 +149,9 @@ async fn main() {
             },
         }]
     } else {
-        config_data.routes.iter().map(|r| {
+        let mut route_configs = config_data.routes.clone();
+        router::sort_by_specificity(&mut route_configs);
+        route_configs.iter().map(|r| {
             let urls = expand_backends(&r.backends, config_data.balancing);
             RouteState {
                 config: r.clone(),

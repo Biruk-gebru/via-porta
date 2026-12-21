@@ -14,27 +14,22 @@ pub fn matches_path(pattern: &str, path: &str) -> bool {
     }
 }
 
-pub fn find_route<'a>(patterns: &'a [String], path: &str) -> Option<&'a str> {
-    let mut best: Option<&str> = None;
-    let mut best_len: usize = 0;
+/// How specific a route is, compared field by field: exact path beats a prefix,
+/// a longer prefix beats a shorter one, a prefix beats the catch-all, and on a tie
+/// a route that also matches a header wins. Same order as the Kubernetes Gateway API.
+fn specificity(route: &RouteConfig) -> (u8, usize, bool) {
+    let (kind, len) = match route.match_pattern.as_deref() {
+        None | Some("*") => (0, 0),
+        Some(p) if p.ends_with("/*") => (1, p.len() - 2),
+        Some(p) => (2, p.len()),
+    };
+    (kind, len, route.match_header.is_some())
+}
 
-    for p in patterns {
-        if matches_path(p, path) {
-            let specificity = if p == "*" {
-                0
-            } else if p.ends_with("/*") {
-                p.len() - 2
-            } else {
-                usize::MAX
-            };
-
-            if specificity > best_len || best.is_none() {
-                best_len = specificity;
-                best = Some(p.as_str());
-            }
-        }
-    }
-    best
+/// Puts the most specific route first, so first-match routing picks the best match
+/// whatever order the routes were written in. Stable: ties keep their config order.
+pub fn sort_by_specificity(routes: &mut [RouteConfig]) {
+    routes.sort_by_key(|r| std::cmp::Reverse(specificity(r)));
 }
 
 /// Returns true if the request matches this route's path and header conditions (AND logic).
@@ -89,22 +84,63 @@ mod tests {
         assert!(!matches_path("/health", "/"));
     }
 
-    #[test]
-    fn find_route_prefers_specificity() {
-        let patterns = vec![
-            "*".to_string(),
-            "/api/*".to_string(),
-            "/api/users".to_string(),
-        ];
-        assert_eq!(find_route(&patterns, "/api/users"), Some("/api/users"));
-        assert_eq!(find_route(&patterns, "/api/orders"), Some("/api/*"));
-        assert_eq!(find_route(&patterns, "/static/x"), Some("*"));
+    fn route(pattern: Option<&str>, header: Option<(&str, &str)>, label: &str) -> RouteConfig {
+        RouteConfig {
+            match_pattern: pattern.map(str::to_string),
+            backends: vec![],
+            match_header: header.map(|(name, value)| HeaderMatch { name: name.to_string(), value: value.to_string() }),
+            split: None,
+            label: Some(label.to_string()),
+            ip_rules: None,
+        }
+    }
+
+    fn labels(routes: &[RouteConfig]) -> Vec<&str> {
+        routes.iter().map(|r| r.label.as_deref().unwrap()).collect()
     }
 
     #[test]
-    fn find_route_returns_none_when_empty() {
-        let patterns: Vec<String> = vec![];
-        assert_eq!(find_route(&patterns, "/anything"), None);
+    fn sort_puts_exact_before_longer_prefix_before_shorter_prefix_before_catch_all() {
+        let mut routes = vec![
+            route(Some("*"), None, "catch-all"),
+            route(Some("/api/*"), None, "api"),
+            route(Some("/api/users"), None, "users"),
+            route(Some("/api/v2/*"), None, "v2"),
+        ];
+        sort_by_specificity(&mut routes);
+        assert_eq!(labels(&routes), ["users", "v2", "api", "catch-all"]);
+    }
+
+    #[test]
+    fn sort_prefers_a_header_match_on_the_same_path() {
+        let mut routes = vec![
+            route(Some("/api/*"), None, "api"),
+            route(Some("/api/*"), Some(("X-Version", "v2")), "api-v2"),
+        ];
+        sort_by_specificity(&mut routes);
+        assert_eq!(labels(&routes), ["api-v2", "api"]);
+    }
+
+    #[test]
+    fn sort_keeps_config_order_for_ties() {
+        let mut routes = vec![
+            route(Some("/aa/*"), None, "first"),
+            route(Some("/bb/*"), None, "second"),
+        ];
+        sort_by_specificity(&mut routes);
+        assert_eq!(labels(&routes), ["first", "second"]);
+    }
+
+    #[test]
+    fn catch_all_written_first_no_longer_swallows_everything() {
+        let mut routes = vec![
+            route(Some("*"), None, "catch-all"),
+            route(Some("/api/*"), None, "api"),
+        ];
+        sort_by_specificity(&mut routes);
+        let headers = HeaderMap::new();
+        let hit = routes.iter().find(|r| match_route(r, "/api/users", &headers)).unwrap();
+        assert_eq!(hit.label.as_deref(), Some("api"));
     }
 
     #[test]
