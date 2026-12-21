@@ -149,7 +149,9 @@ async fn main() {
             },
         }]
     } else {
-        config_data.routes.iter().map(|r| {
+        let mut route_configs = config_data.routes.clone();
+        router::sort_by_specificity(&mut route_configs);
+        route_configs.iter().map(|r| {
             let urls = expand_backends(&r.backends, config_data.balancing);
             RouteState {
                 config: r.clone(),
@@ -217,7 +219,7 @@ async fn main() {
     }
 
     // Background task: hot-swaps backend lists when config changes
-    let backends_for_updater = Arc::clone(&state.routes[0].backends);
+    let backends_for_updater = Arc::clone(&backends_lock);
     let dashboard_for_updater = Arc::clone(&dashboard);
     let balancing_mode_for_updater = config_data.balancing;
     tokio::spawn(async move {
