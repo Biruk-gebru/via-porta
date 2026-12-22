@@ -58,6 +58,29 @@ pub struct BackendInfo {
     pub route_label: String,
 }
 
+#[cfg(test)]
+impl BackendInfo {
+    /// A backend for tests: healthy exactly when its circuit is Closed.
+    pub fn for_test(url: &str, circuit_state: CircuitState) -> Self {
+        BackendInfo {
+            url: url.to_string(),
+            weight: 1,
+            request_count: 0,
+            error_count: 0,
+            latency_history: VecDeque::new(),
+            last_hit: None,
+            health_path: "/health".to_string(),
+            is_healthy: circuit_state == CircuitState::Closed,
+            last_checked: None,
+            failed_count: 0,
+            circuit_state,
+            manually_disabled: false,
+            active_connections: Arc::new(AtomicI64::new(0)),
+            route_label: "api".to_string(),
+        }
+    }
+}
+
 /// A single proxied request, stored in the TUI's recent request log.
 pub struct RequestLog {
     pub method: String,

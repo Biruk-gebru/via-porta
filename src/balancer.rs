@@ -12,7 +12,8 @@ use crate::middleware::ip_rules::IpRules;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-/// A backend can take traffic unless it is disabled, unhealthy, or its circuit is open.
+/// A backend can take traffic unless it is disabled, unhealthy, or its circuit is open
+/// or half-open (the health checker runs the half-open trial, not real requests).
 /// Backends the dashboard doesn't know about are never health-checked, so they count as available.
 fn is_available(dash: &DashboardState, url: &str) -> bool {
     dash.backends.iter()
@@ -21,7 +22,7 @@ fn is_available(dash: &DashboardState, url: &str) -> bool {
             !b.manually_disabled && match &b.circuit_state {
                 CircuitState::Closed   => b.is_healthy,
                 CircuitState::Open { .. } => false,
-                CircuitState::HalfOpen => true,
+                CircuitState::HalfOpen => false,
             }
         })
         .unwrap_or(true)
@@ -50,9 +51,7 @@ impl RouteState {
 
         if let Some(pin_idx) = dash.pinned_backend {
             if let Some(b) = dash.backends.get(pin_idx) {
-                let eligible = !b.manually_disabled
-                    && !matches!(b.circuit_state, CircuitState::Open { .. });
-                if eligible {
+                if is_available(&dash, &b.url) {
                     return Some(b.url.clone());
                 }
                 // Pinned backend is down, fall through to normal balancing
@@ -138,29 +137,14 @@ mod tests {
     use crate::dashboard::{BackendInfo, DashboardState};
     use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicI64, AtomicU64};
+    use std::sync::atomic::AtomicU64;
     use std::time::Instant;
 
     const STABLE: &str = "http://127.0.0.1:4000";
     const CANARY: &str = "http://127.0.0.1:4002";
 
     fn backend(url: &str, circuit_state: CircuitState) -> BackendInfo {
-        BackendInfo {
-            url: url.to_string(),
-            weight: 1,
-            request_count: 0,
-            error_count: 0,
-            latency_history: VecDeque::new(),
-            last_hit: None,
-            health_path: "/health".to_string(),
-            is_healthy: circuit_state == CircuitState::Closed,
-            last_checked: None,
-            failed_count: 0,
-            circuit_state,
-            manually_disabled: false,
-            active_connections: Arc::new(AtomicI64::new(0)),
-            route_label: "api".to_string(),
-        }
+        BackendInfo::for_test(url, circuit_state)
     }
 
     fn route(backends: Vec<BackendInfo>) -> RouteState {
@@ -274,5 +258,21 @@ mod tests {
             before != C && c_down.next_backend(ip, BalancingMode::IpHash).unwrap() != before
         }).count();
         assert_eq!(moved, 0, "{moved} of {} clients on a live backend were moved", ips.len());
+    }
+
+    #[test]
+    fn half_open_backend_takes_no_real_traffic() {
+        let r = route(vec![backend(STABLE, CircuitState::Closed), backend(CANARY, CircuitState::HalfOpen)]);
+        assert_eq!(r.next_split_backend(&split(), last_slot), Some(STABLE.to_string()));
+    }
+
+    #[test]
+    fn pinned_backend_is_skipped_when_unhealthy() {
+        let mut sick = backend(A, CircuitState::Closed);
+        sick.is_healthy = false;
+        let r = route(vec![sick, backend(B, CircuitState::Closed)]);
+        *r.backends.write().unwrap() = vec![A.to_string(), B.to_string()];
+        r.dashboard.lock().unwrap().pinned_backend = Some(0);
+        assert_eq!(r.next_backend("10.0.0.1", BalancingMode::RoundRobin), Some(B.to_string()));
     }
 }
