@@ -153,7 +153,17 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
 
     let response = match proxy_response {
         Ok(r) => r,
-        Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
+        Err(e) => {
+            if let Ok(mut dash) = state.global_dashboard.lock() {
+                let msg = dash.backends.iter_mut()
+                    .find(|b| b.url == available_backend)
+                    .and_then(|info| crate::health::record_request(info, false, state.failure_threshold));
+                if let Some(msg) = msg {
+                    dash.status_msg = msg;
+                }
+            }
+            return (StatusCode::BAD_GATEWAY, e).into_response();
+        }
     };
 
     let duration = start_time.elapsed().as_millis();
@@ -179,8 +189,9 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
 
     // Record to TUI dashboard (scoped so the lock drops before the .await)
     if let Ok(mut dash) = state.global_dashboard.lock() {
-
+        let mut trip_msg = None;
         if let Some(info) = dash.backends.iter_mut().find(|b| b.url == available_backend) {
+            trip_msg = crate::health::record_request(info, status.as_u16() < 500, state.failure_threshold);
             info.request_count += 1;
             info.last_hit = Some(Instant::now());
             // Track latency for sparkline (last 30 samples)
@@ -192,6 +203,9 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
             if status.as_u16() >= 500 {
                 info.error_count += 1;
             }
+        }
+        if let Some(msg) = trip_msg {
+            dash.status_msg = msg;
         }
         dash.total_request += 1;
 
@@ -269,5 +283,76 @@ mod tests {
     #[test]
     fn returns_none_without_header_or_peer_address() {
         assert_eq!(resolve_client_ip(&HeaderMap::new(), &Extensions::new()), None);
+    }
+
+    use crate::balancer::{GateWayState, RouteState};
+    use crate::config::{BalancingMode, RouteConfig};
+    use crate::dashboard::{BackendInfo, CircuitState, DashboardState};
+    use std::sync::RwLock;
+    use std::sync::atomic::AtomicUsize;
+
+    fn gateway(url: &str, failure_threshold: u64) -> SharedState {
+        let dashboard = DashboardState::for_test(vec![BackendInfo::for_test(url, CircuitState::Closed)]);
+        Arc::new(GateWayState {
+            routes: vec![RouteState {
+                config: RouteConfig {
+                    match_pattern: Some("*".to_string()),
+                    backends: vec![],
+                    match_header: None,
+                    split: None,
+                    label: None,
+                    ip_rules: None,
+                },
+                backends: Arc::new(RwLock::new(vec![url.to_string()])),
+                counter: AtomicUsize::new(0),
+                dashboard: Arc::clone(&dashboard),
+                ip_rules: None,
+            }],
+            client: reqwest::Client::new(),
+            global_dashboard: dashboard,
+            balancing: BalancingMode::RoundRobin,
+            rate_limiter: None,
+            max_body_bytes: None,
+            log_tx: None,
+            failure_threshold,
+        })
+    }
+
+    async fn send(state: &SharedState) -> StatusCode {
+        let request = AxumRequest::builder().uri("/api/users").body(Body::empty()).unwrap();
+        proxy_request(State(Arc::clone(state)), request).await.into_response().status()
+    }
+
+    #[tokio::test]
+    async fn consecutive_5xx_responses_trip_the_circuit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let backend = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::INTERNAL_SERVER_ERROR }
+        });
+        tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
+
+        let state = gateway(&url, 5);
+        for _ in 0..5 {
+            assert_eq!(send(&state).await, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert_eq!(send(&state).await, StatusCode::SERVICE_UNAVAILABLE, "6th request still forwarded");
+        assert_eq!(hits.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test]
+    async fn consecutive_connection_failures_trip_the_circuit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let state = gateway(&url, 5);
+        for _ in 0..5 {
+            assert_eq!(send(&state).await, StatusCode::BAD_GATEWAY);
+        }
+        assert_eq!(send(&state).await, StatusCode::SERVICE_UNAVAILABLE, "6th request still forwarded");
     }
 }

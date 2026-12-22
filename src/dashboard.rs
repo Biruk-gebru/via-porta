@@ -52,6 +52,7 @@ pub struct BackendInfo {
     pub is_healthy: bool,
     pub last_checked: Option<Instant>,
     pub failed_count: u64,
+    pub consecutive_errors: u64,             // failed real requests in a row, for outlier detection
     pub circuit_state: CircuitState,
     pub manually_disabled: bool,
     pub active_connections: Arc<AtomicI64>,
@@ -73,11 +74,32 @@ impl BackendInfo {
             is_healthy: circuit_state == CircuitState::Closed,
             last_checked: None,
             failed_count: 0,
+            consecutive_errors: 0,
             circuit_state,
             manually_disabled: false,
             active_connections: Arc::new(AtomicI64::new(0)),
             route_label: "api".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+impl DashboardState {
+    /// An empty dashboard around the given backends, for tests.
+    pub fn for_test(backends: Vec<BackendInfo>) -> SharedDashboard {
+        Arc::new(Mutex::new(DashboardState {
+            backends,
+            recent_request: VecDeque::new(),
+            total_request: 0,
+            status_msg: String::new(),
+            health_check_interval_secs: 5,
+            selected_backend: 0,
+            pinned_backend: None,
+            current_tab: 0,
+            search_mode: false,
+            search_query: String::new(),
+            blocked_requests: Arc::new(AtomicU64::new(0)),
+        }))
     }
 }
 
