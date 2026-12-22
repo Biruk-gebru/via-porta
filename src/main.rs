@@ -20,7 +20,7 @@ use crate::middleware::ip_rules::{ip_filter, parse_cidrs, IpRules};
 use ipnetwork::IpNetwork;
 use crate::middleware::auth::require_auth;
 use crate::config::{AuthConfig, Config, BackendConfig, BalancingMode, RouteConfig, LogRecord};
-use crate::dashboard::{BackendInfo, CircuitState, DashboardState, SharedDashboard};
+use crate::dashboard::{CircuitState, DashboardState, SharedDashboard};
 use crate::rate_limiter::{rate_limit, RateLimiter};
 use crate::middleware::request_id::check_and_inject_request_id;
 use crate::admin::{AdminState, admin_router};
@@ -30,7 +30,7 @@ use axum::middleware::from_fn;
 use reqwest::Client;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 use tower_http::trace::TraceLayer;
@@ -88,32 +88,7 @@ async fn main() {
 
     // Dashboard must be built before routes so we can clone the Arc into each RouteState
     let dashboard: SharedDashboard = Arc::new(Mutex::new(DashboardState {
-        backends: config_data.backends.iter().map(|b| {
-            let label = config_data.routes.iter()
-                .find(|r| r.backends.iter().any(|rb| rb.url == b.url))
-                .map(|r| r.label.clone()
-                    .unwrap_or_else(|| r.match_pattern.clone().unwrap_or_else(|| "*".to_string())))
-                .unwrap_or_else(|| "default".to_string());
-
-            let saved = saved_state.iter().find(|s| s.url == b.url);
-            BackendInfo {
-                url: b.url.clone(),
-                health_path: b.health_path.clone().unwrap_or_else(|| "/".to_string()),
-                request_count: saved.map_or(0, |s| s.request_count as u64),
-                error_count: saved.map_or(0, |s| s.error_count as u64),
-                latency_history: VecDeque::new(),
-                weight: b.weight,
-                last_hit: None,
-                is_healthy: true,
-                last_checked: None,
-                circuit_state: saved.map_or(CircuitState::Closed, |s| CircuitState::from_db_string(&s.circuit_state)),
-                failed_count: saved.map_or(0, |s| s.failed_count as u64),
-                consecutive_errors: 0,
-                manually_disabled: false,
-                active_connections: Arc::new(AtomicI64::new(0)),
-                route_label: label,
-            }
-        }).collect(),
+        backends: Vec::new(),
         recent_request: VecDeque::new(),
         total_request: 0,
         status_msg: String::new(),
@@ -149,6 +124,23 @@ async fn main() {
             .map(|r| route_state(r, config_data.balancing, &dashboard))
             .collect()
     };
+
+    // Put every backend a route can reach on the dashboard, then restore saved stats
+    let startup_configs: Vec<&BackendConfig> = config_data.backends.iter()
+        .chain(config_data.routes.iter().flat_map(|r| r.backends.iter()))
+        .collect();
+    reload::sync_dashboard(&dashboard, &routes, &startup_configs);
+    {
+        let mut dash = dashboard.lock().unwrap();
+        for b in dash.backends.iter_mut() {
+            if let Some(saved) = saved_state.iter().find(|s| s.url == b.url) {
+                b.request_count = saved.request_count as u64;
+                b.error_count = saved.error_count as u64;
+                b.failed_count = saved.failed_count as u64;
+                b.circuit_state = CircuitState::from_db_string(&saved.circuit_state);
+            }
+        }
+    }
 
     // Channel for config watcher
     let (tx, mut rx) = mpsc::channel::<reload::BackendUpdate>(10);
