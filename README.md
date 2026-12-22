@@ -14,11 +14,11 @@ via-porta routes HTTP traffic across backend servers with health-aware load bala
 - **Security** - JWT auth (HS256), IP allowlist/denylist (per-route), per-IP rate limiting
 - **Observability** - Prometheus metrics, structured JSON access logs, X-Request-ID propagation
 - **TLS termination** - HTTPS via rustls with automatic cert reload
-- **Hot-reload** - Edit `config.yaml` while running, changes apply instantly
+- **Hot-reload** - Edit `config.yaml` while running: backend lists (top-level and per route) and the global IP rules apply instantly; other settings need a restart (see [doc/ARCHITECTURE.md](doc/ARCHITECTURE.md#what-changes-without-a-restart))
 - **Admin API** - REST endpoints to manage backends at runtime
-- **Centralised config** - Optional etcd integration with graceful fallback to local YAML
-- **Peer sync** - Gossip protocol (chitchat) shares health state across multiple instances
-- **Persistence** - SQLite saves backend stats across restarts
+- **Centralised config** - Optional etcd key for the backend list, reconnecting if etcd goes away, with the local YAML in effect meanwhile
+- **Peer sync** - Gossip (chitchat) shares health state across instances; a peer's "down" report triggers an immediate local check
+- **Persistence** - SQLite saves backend stats every 30 s and on exit, restored on startup
 - **Live TUI** - Real-time dashboard with per-backend stats, request log, and keyboard controls
 
 ## Quick Start
@@ -88,6 +88,7 @@ src/
   dashboard.rs       Shared runtime state
   health.rs          Health checks + circuit breaker
   rate_limiter.rs    Per-IP sliding window rate limiter
+  reload.rs          Apply reloaded backend lists to routes and the dashboard
   persistence.rs     SQLite state save/restore
   etcd_config.rs     etcd backend config watcher
   gossip.rs          Chitchat gossip peer sync

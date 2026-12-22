@@ -1,3 +1,4 @@
+use std::time::SystemTime;
 use std::fs;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -6,6 +7,7 @@ use std::path::Path;
 use axum_server::tls_rustls::RustlsConfig;
 use arc_swap::ArcSwap;
 use crate::middleware::ip_rules::IpRules;
+use crate::reload::BackendUpdate;
 
 #[derive(serde::Serialize)]
 pub struct LogRecord {
@@ -166,7 +168,7 @@ impl Config {
         serde_yaml::from_str(&content).expect("Failed to parse config")
     }
 
-    pub fn start_watcher(path: &str, sender: mpsc::Sender<Vec<BackendConfig>>, ip_rules_arc: Arc<ArcSwap<Option<IpRules>>>) {
+    pub fn start_watcher(path: &str, sender: mpsc::Sender<BackendUpdate>, ip_rules_arc: Arc<ArcSwap<Option<IpRules>>>) {
         let path = path.to_string();
         let path_clone = path.clone();
 
@@ -180,17 +182,17 @@ impl Config {
                             std::thread::sleep(std::time::Duration::from_millis(100));
                             let content = match fs::read_to_string(&path_clone) {
                                 Ok(c) => c,
-                                Err(e) => { eprintln!("Failed to read config: {}", e); return; }
+                                Err(e) => { tracing::warn!("config reload: failed to read config: {}", e); return; }
                             };
                             let config: Config = match serde_yaml::from_str(&content) {
                                 Ok(c) => c,
-                                Err(e) => { eprintln!("Failed to parse config: {}", e); return; }
+                                Err(e) => { tracing::warn!("config reload: failed to parse config, keeping the old one: {}", e); return; }
                             };
-                            let _ = sender_clone.blocking_send(config.backends);
+                            let _ = sender_clone.blocking_send(BackendUpdate { backends: config.backends, routes: Some(config.routes) });
                             ip_rules_arc.store(Arc::new(config.ip_rules.as_ref().map(IpRules::from_config)));
                         }
                     },
-                    Err(e) => eprintln!("Error watching file: {:?}", e),
+                    Err(e) => tracing::warn!("config reload: error watching file: {:?}", e),
                 }
             }).expect("Failed to create watcher");
 
@@ -202,22 +204,67 @@ impl Config {
         });
     }
 
+    /// Polls the cert and key every 5 seconds and reloads them when either changes.
+    /// A file that is briefly missing (renewal tools swap files around) skips that round
+    /// instead of killing the watcher.
     pub fn start_cert_watcher(cert_path: &str, key_path: &str, rustls_config: RustlsConfig) {
         let cert = cert_path.to_string();
         let key = key_path.to_string();
         tokio::spawn(async move {
-            let mut last_mod = fs::metadata(&cert).and_then(|m| m.modified()).unwrap();
-            let mut last_mod_key = fs::metadata(&key).and_then(|m| m.modified()).unwrap();
+            let mut last = (modified(&cert), modified(&key));
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                let current_mod = fs::metadata(&cert).and_then(|m| m.modified()).unwrap();
-                let current_mod_key = fs::metadata(&key).and_then(|m| m.modified()).unwrap();
-                if current_mod != last_mod || current_mod_key != last_mod_key {
-                    last_mod = current_mod;
-                    last_mod_key = current_mod_key;
-                    let _ = rustls_config.reload_from_pem_file(&cert, &key).await;
+                let now = (modified(&cert), modified(&key));
+                if !cert_files_changed(last, now) {
+                    continue;
+                }
+                match rustls_config.reload_from_pem_file(&cert, &key).await {
+                    Ok(()) => last = now,
+                    Err(e) => tracing::warn!("TLS reload failed, keeping the old certificate: {}", e),
                 }
             }
         });
+    }
+}
+
+fn modified(path: &str) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+type CertTimes = (Option<SystemTime>, Option<SystemTime>);
+
+/// Reload only when both files are readable and at least one changed since the last load.
+fn cert_files_changed(last: CertTimes, now: CertTimes) -> bool {
+    now.0.is_some() && now.1.is_some() && now != last
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn at(secs: u64) -> Option<SystemTime> {
+        Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    #[test]
+    fn a_missing_file_skips_the_round() {
+        assert!(!cert_files_changed((at(1), at(1)), (None, at(1))));
+        assert!(!cert_files_changed((at(1), at(1)), (at(2), None)));
+    }
+
+    #[test]
+    fn a_renewed_cert_is_reloaded() {
+        assert!(cert_files_changed((at(1), at(1)), (at(2), at(2))));
+    }
+
+    #[test]
+    fn unchanged_files_are_left_alone() {
+        assert!(!cert_files_changed((at(1), at(1)), (at(1), at(1))));
+    }
+
+    #[test]
+    fn a_file_that_comes_back_renewed_is_reloaded() {
+        assert!(cert_files_changed((None, at(1)), (at(2), at(1))));
     }
 }

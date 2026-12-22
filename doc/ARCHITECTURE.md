@@ -218,9 +218,22 @@ admin:
 | `/admin/backends/:url/enable` | POST | Enable a backend |
 | `/admin/drain` | POST | Graceful shutdown |
 
+## What changes without a restart
+
+| Setting | Without a restart? |
+|---|---|
+| `backends` (top-level list) | Yes, from `config.yaml` or etcd |
+| A route's `backends` | Yes, from `config.yaml`, for routes that already exist (matched by `match` and `match_header`) |
+| Global `ip_rules` | Yes |
+| TLS cert and key files | Yes, polled every 5 s |
+| Adding or removing routes, `split` groups, per-route `ip_rules` | No, restart |
+| `balancing`, `rate_limit`, `auth`, `circuit_breaker`, `trusted_proxies`, ports, `admin`, `gossip`, `etcd` | No, restart |
+
+A config file that fails to parse is ignored and logged; the running config stays in effect. The dashboard always lists exactly the backends some route can reach, plus the top-level list, so every one of them is health checked; a backend removed from the config stops getting traffic.
+
 ## Persistence
 
-Backend stats (request_count, error_count, failed_count, circuit_state) are saved to `via_porta_state.db` (SQLite) when the TUI exits and restored on startup.
+Backend stats (request_count, error_count, failed_count, circuit_state) are saved to `via_porta_state.db` (SQLite) every 30 seconds, on Ctrl+C and when the TUI exits, each time in one transaction, and restored on startup. A crash loses at most the last 30 seconds. An Open circuit is restored as Closed, since its trip time can't be carried over.
 
 ## Centralised Config (etcd)
 
@@ -230,7 +243,7 @@ etcd:
   key: "/via-porta/backends"
 ```
 
-Watches the etcd key for changes and hot-reloads backends. Falls back gracefully to local YAML if etcd is unreachable. The value in etcd should be a YAML backend list:
+Watches the etcd key and hot-reloads the top-level backend list (etcd doesn't hold routes). If etcd is unreachable at startup or the watch drops later, via-porta keeps running on the local YAML and reconnects with backoff (1 s doubling to 30 s). The value in etcd should be a YAML backend list:
 
 ```
 [{url: "http://127.0.0.1:4000", weight: 3}, {url: "http://127.0.0.1:4001", weight: 1}]
@@ -245,7 +258,7 @@ gossip:
   seed_nodes: ["127.0.0.1:7947"]
 ```
 
-Uses the chitchat crate (Raft-style gossip over UDP) to share backend health state across via-porta instances. If any peer reports a backend as unhealthy, the local instance marks it unhealthy too (pessimistic merge).
+Uses the chitchat crate (scuttlebutt gossip over UDP) to share backend health state across via-porta instances. When a peer reports a backend as unhealthy that this instance still thinks is healthy, this instance probes it immediately and its own result decides, so one peer with a bad network path can't take a backend out. Each run uses its start time as the chitchat generation, so peers drop a restarted node's stale state.
 
 To test with two instances, use separate config files with different gossip ports and point each instance's seed_nodes at the other.
 

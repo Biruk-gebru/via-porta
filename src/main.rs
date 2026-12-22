@@ -11,6 +11,7 @@ mod admin;
 mod persistence;
 mod etcd_config;
 mod gossip;
+mod reload;
 
 use crate::balancer::{GateWayState, RouteState, SharedState};
 use crate::proxy::proxy_request;
@@ -19,7 +20,7 @@ use crate::middleware::ip_rules::{ip_filter, parse_cidrs, IpRules};
 use ipnetwork::IpNetwork;
 use crate::middleware::auth::require_auth;
 use crate::config::{AuthConfig, Config, BackendConfig, BalancingMode, RouteConfig, LogRecord};
-use crate::dashboard::{BackendInfo, CircuitState, DashboardState, SharedDashboard};
+use crate::dashboard::{CircuitState, DashboardState, SharedDashboard};
 use crate::rate_limiter::{rate_limit, RateLimiter};
 use crate::middleware::request_id::check_and_inject_request_id;
 use crate::admin::{AdminState, admin_router};
@@ -29,7 +30,7 @@ use axum::middleware::from_fn;
 use reqwest::Client;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 use tower_http::trace::TraceLayer;
@@ -87,32 +88,7 @@ async fn main() {
 
     // Dashboard must be built before routes so we can clone the Arc into each RouteState
     let dashboard: SharedDashboard = Arc::new(Mutex::new(DashboardState {
-        backends: config_data.backends.iter().map(|b| {
-            let label = config_data.routes.iter()
-                .find(|r| r.backends.iter().any(|rb| rb.url == b.url))
-                .map(|r| r.label.clone()
-                    .unwrap_or_else(|| r.match_pattern.clone().unwrap_or_else(|| "*".to_string())))
-                .unwrap_or_else(|| "default".to_string());
-
-            let saved = saved_state.iter().find(|s| s.url == b.url);
-            BackendInfo {
-                url: b.url.clone(),
-                health_path: b.health_path.clone().unwrap_or_else(|| "/".to_string()),
-                request_count: saved.map_or(0, |s| s.request_count as u64),
-                error_count: saved.map_or(0, |s| s.error_count as u64),
-                latency_history: VecDeque::new(),
-                weight: b.weight,
-                last_hit: None,
-                is_healthy: true,
-                last_checked: None,
-                circuit_state: saved.map_or(CircuitState::Closed, |s| CircuitState::from_db_string(&s.circuit_state)),
-                failed_count: saved.map_or(0, |s| s.failed_count as u64),
-                consecutive_errors: 0,
-                manually_disabled: false,
-                active_connections: Arc::new(AtomicI64::new(0)),
-                route_label: label,
-            }
-        }).collect(),
+        backends: Vec::new(),
         recent_request: VecDeque::new(),
         total_request: 0,
         status_msg: String::new(),
@@ -149,8 +125,25 @@ async fn main() {
             .collect()
     };
 
+    // Put every backend a route can reach on the dashboard, then restore saved stats
+    let startup_configs: Vec<&BackendConfig> = config_data.backends.iter()
+        .chain(config_data.routes.iter().flat_map(|r| r.backends.iter()))
+        .collect();
+    reload::sync_dashboard(&dashboard, &routes, &startup_configs);
+    {
+        let mut dash = dashboard.lock().unwrap();
+        for b in dash.backends.iter_mut() {
+            if let Some(saved) = saved_state.iter().find(|s| s.url == b.url) {
+                b.request_count = saved.request_count as u64;
+                b.error_count = saved.error_count as u64;
+                b.failed_count = saved.failed_count as u64;
+                b.circuit_state = CircuitState::from_db_string(&saved.circuit_state);
+            }
+        }
+    }
+
     // Channel for config watcher
-    let (tx, mut rx) = mpsc::channel::<Vec<BackendConfig>>(10);
+    let (tx, mut rx) = mpsc::channel::<reload::BackendUpdate>(10);
 
     // Per-IP rate limiter (None if not configured)
     let rate_limiter: Option<Arc<RateLimiter>> = config_data.rate_limit.as_ref()
@@ -199,58 +192,26 @@ async fn main() {
             listen_addr,
             gossip_cfg.seed_nodes.clone(),
             Arc::clone(&dashboard),
+            state.client.clone(),
+            Duration::from_secs(config_data.circuit_breaker.cooldown),
+            config_data.circuit_breaker.failure_threshold,
         ).await;
     }
 
-    // Background task: hot-swaps backend lists when config changes
+    // Background task: applies reloaded backend lists from config.yaml or etcd
     let backends_for_updater = Arc::clone(&backends_lock);
     let dashboard_for_updater = Arc::clone(&dashboard);
+    let state_for_updater = Arc::clone(&state);
     let balancing_mode_for_updater = config_data.balancing;
     tokio::spawn(async move {
-        while let Some(new_backends) = rx.recv().await {
-            let new_urls: Vec<String> = expand_backends(&new_backends, balancing_mode_for_updater);
-
-            // Update the balancer's URL list
-            {
-                let mut backends = backends_for_updater.write().unwrap();
-                *backends = new_urls.clone();
-            }
-
-            // Sync the dashboard so the TUI reflects the new config
-            {
-                let mut dash = dashboard_for_updater.lock().unwrap();
-
-                for bc in &new_backends {
-                    if let Some(existing) = dash.backends.iter_mut().find(|b| b.url == bc.url) {
-                        existing.weight = bc.weight;
-                        existing.health_path = bc.health_path.clone().unwrap_or_else(|| "/".to_string());
-                    } else {
-                        dash.backends.push(BackendInfo {
-                            url: bc.url.clone(),
-                            health_path: bc.health_path.clone().unwrap_or_else(|| "/".to_string()),
-                            request_count: 0,
-                            error_count: 0,
-                            latency_history: VecDeque::new(),
-                            weight: bc.weight,
-                            last_hit: None,
-                            is_healthy: true,
-                            last_checked: None,
-                            circuit_state: CircuitState::Closed,
-                            failed_count: 0,
-                            consecutive_errors: 0,
-                            manually_disabled: false,
-                            active_connections: Arc::new(AtomicI64::new(0)),
-                            route_label: "reloaded".to_string(),
-                        });
-                    }
-                }
-
-                // Remove backends that were dropped from config
-                let unique_urls: Vec<&str> = new_backends.iter().map(|b| b.url.as_str()).collect();
-                dash.backends.retain(|b| unique_urls.contains(&b.url.as_str()));
-
-                dash.status_msg = format!("Config reloaded: {} backends active", new_backends.len());
-            }
+        while let Some(update) = rx.recv().await {
+            reload::apply_update(
+                &update,
+                &backends_for_updater,
+                &state_for_updater.routes,
+                &dashboard_for_updater,
+                balancing_mode_for_updater,
+            );
         }
     });
 
@@ -315,20 +276,22 @@ async fn main() {
         });
     }
 
-    // Spawn a background task that saves state on Ctrl+C
+    // Save stats every 30 s so a crash loses at most that much
+    let periodic_dashboard = Arc::clone(&dashboard);
+    let periodic_db = db.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            persistence::save_dashboard(&periodic_db, &periodic_dashboard).await;
+        }
+    });
+
+    // Save on Ctrl+C
     let shutdown_dashboard = Arc::clone(&dashboard);
     let shutdown_db = db.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
-        eprintln!("Ctrl+C received, saving state...");
-        let backends: Vec<_> = shutdown_dashboard.lock()
-            .map(|dash| dash.backends.iter().map(|b| (b.url.clone(), b.request_count, b.error_count, b.failed_count, b.circuit_state.to_db_string().to_string())).collect())
-            .unwrap_or_default();
-        for (url, req, err, fail, circuit) in &backends {
-            let _ = sqlx::query("INSERT OR REPLACE INTO backend_state (url, request_count, error_count, failed_count, circuit_state) VALUES (?, ?, ?, ?, ?)")
-                .bind(url).bind(*req as i64).bind(*err as i64).bind(*fail as i64).bind(circuit)
-                .execute(&shutdown_db).await;
-        }
+        persistence::save_dashboard(&shutdown_db, &shutdown_dashboard).await;
         std::process::exit(0);
     });
 
@@ -336,9 +299,7 @@ async fn main() {
     tui::run_tui(Arc::clone(&dashboard)).expect("TUI crashed");
 
     // Save state on clean exit (user pressed 'q')
-    if let Ok(dash) = dashboard.lock() {
-        persistence::save_state(&db, &dash.backends).await;
-    }
+    persistence::save_dashboard(&db, &dashboard).await;
 }
 
 /// Expands a backend list into a rotation Vec, repeating each URL `weight` times.
