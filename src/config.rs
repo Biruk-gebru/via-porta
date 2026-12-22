@@ -6,6 +6,7 @@ use std::path::Path;
 use axum_server::tls_rustls::RustlsConfig;
 use arc_swap::ArcSwap;
 use crate::middleware::ip_rules::IpRules;
+use crate::reload::BackendUpdate;
 
 #[derive(serde::Serialize)]
 pub struct LogRecord {
@@ -166,7 +167,7 @@ impl Config {
         serde_yaml::from_str(&content).expect("Failed to parse config")
     }
 
-    pub fn start_watcher(path: &str, sender: mpsc::Sender<Vec<BackendConfig>>, ip_rules_arc: Arc<ArcSwap<Option<IpRules>>>) {
+    pub fn start_watcher(path: &str, sender: mpsc::Sender<BackendUpdate>, ip_rules_arc: Arc<ArcSwap<Option<IpRules>>>) {
         let path = path.to_string();
         let path_clone = path.clone();
 
@@ -186,7 +187,7 @@ impl Config {
                                 Ok(c) => c,
                                 Err(e) => { eprintln!("Failed to parse config: {}", e); return; }
                             };
-                            let _ = sender_clone.blocking_send(config.backends);
+                            let _ = sender_clone.blocking_send(BackendUpdate { backends: config.backends, routes: Some(config.routes) });
                             ip_rules_arc.store(Arc::new(config.ip_rules.as_ref().map(IpRules::from_config)));
                         }
                     },

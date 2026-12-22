@@ -11,6 +11,7 @@ mod admin;
 mod persistence;
 mod etcd_config;
 mod gossip;
+mod reload;
 
 use crate::balancer::{GateWayState, RouteState, SharedState};
 use crate::proxy::proxy_request;
@@ -150,7 +151,7 @@ async fn main() {
     };
 
     // Channel for config watcher
-    let (tx, mut rx) = mpsc::channel::<Vec<BackendConfig>>(10);
+    let (tx, mut rx) = mpsc::channel::<reload::BackendUpdate>(10);
 
     // Per-IP rate limiter (None if not configured)
     let rate_limiter: Option<Arc<RateLimiter>> = config_data.rate_limit.as_ref()
@@ -202,55 +203,20 @@ async fn main() {
         ).await;
     }
 
-    // Background task: hot-swaps backend lists when config changes
+    // Background task: applies reloaded backend lists from config.yaml or etcd
     let backends_for_updater = Arc::clone(&backends_lock);
     let dashboard_for_updater = Arc::clone(&dashboard);
+    let state_for_updater = Arc::clone(&state);
     let balancing_mode_for_updater = config_data.balancing;
     tokio::spawn(async move {
-        while let Some(new_backends) = rx.recv().await {
-            let new_urls: Vec<String> = expand_backends(&new_backends, balancing_mode_for_updater);
-
-            // Update the balancer's URL list
-            {
-                let mut backends = backends_for_updater.write().unwrap();
-                *backends = new_urls.clone();
-            }
-
-            // Sync the dashboard so the TUI reflects the new config
-            {
-                let mut dash = dashboard_for_updater.lock().unwrap();
-
-                for bc in &new_backends {
-                    if let Some(existing) = dash.backends.iter_mut().find(|b| b.url == bc.url) {
-                        existing.weight = bc.weight;
-                        existing.health_path = bc.health_path.clone().unwrap_or_else(|| "/".to_string());
-                    } else {
-                        dash.backends.push(BackendInfo {
-                            url: bc.url.clone(),
-                            health_path: bc.health_path.clone().unwrap_or_else(|| "/".to_string()),
-                            request_count: 0,
-                            error_count: 0,
-                            latency_history: VecDeque::new(),
-                            weight: bc.weight,
-                            last_hit: None,
-                            is_healthy: true,
-                            last_checked: None,
-                            circuit_state: CircuitState::Closed,
-                            failed_count: 0,
-                            consecutive_errors: 0,
-                            manually_disabled: false,
-                            active_connections: Arc::new(AtomicI64::new(0)),
-                            route_label: "reloaded".to_string(),
-                        });
-                    }
-                }
-
-                // Remove backends that were dropped from config
-                let unique_urls: Vec<&str> = new_backends.iter().map(|b| b.url.as_str()).collect();
-                dash.backends.retain(|b| unique_urls.contains(&b.url.as_str()));
-
-                dash.status_msg = format!("Config reloaded: {} backends active", new_backends.len());
-            }
+        while let Some(update) = rx.recv().await {
+            reload::apply_update(
+                &update,
+                &backends_for_updater,
+                &state_for_updater.routes,
+                &dashboard_for_updater,
+                balancing_mode_for_updater,
+            );
         }
     });
 
