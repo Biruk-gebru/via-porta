@@ -134,7 +134,7 @@ routes:
       - url: "http://127.0.0.1:4000"
 ```
 
-Per-route rules override global rules. IPv6-mapped addresses (e.g. `::ffff:192.168.1.5`) are automatically normalised to IPv4 before matching.
+Per-route rules replace the global rules for that route; routes without their own rules use the global ones, including after a hot reload. Both are checked at the door, before auth and before the body is read. IPv6-mapped addresses (e.g. `::ffff:192.168.1.5`) are automatically normalised to IPv4 before matching.
 
 ### Rate Limiting
 

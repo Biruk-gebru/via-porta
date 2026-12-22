@@ -16,7 +16,7 @@ use crate::balancer::{GateWayState, RouteState, SharedState};
 use crate::proxy::proxy_request;
 use crate::middleware::ip_rules::{ip_filter, IpRules};
 use crate::middleware::auth::require_auth;
-use crate::config::{AuthConfig, Config, BackendConfig, BalancingMode, IpRulesConfig, RouteConfig, LogRecord};
+use crate::config::{AuthConfig, Config, BackendConfig, BalancingMode, RouteConfig, LogRecord};
 use crate::dashboard::{BackendInfo, CircuitState, DashboardState, SharedDashboard};
 use crate::rate_limiter::RateLimiter;
 use crate::middleware::request_id::check_and_inject_request_id;
@@ -143,17 +143,13 @@ async fn main() {
             backends: Arc::clone(&backends_lock),
             counter: AtomicUsize::new(0),
             dashboard: Arc::clone(&dashboard),
-            ip_rules: if let Some(ip_rules) = &config_data.ip_rules {
-                Some(IpRules::from_config(ip_rules))
-            } else {
-                None
-            },
+            ip_rules: None,
         }]
     } else {
         let mut route_configs = config_data.routes.clone();
         router::sort_by_specificity(&mut route_configs);
         route_configs.iter()
-            .map(|r| route_state(r, config_data.ip_rules.as_ref(), config_data.balancing, &dashboard))
+            .map(|r| route_state(r, config_data.balancing, &dashboard))
             .collect()
     };
 
@@ -352,14 +348,15 @@ async fn main() {
 /// Expands a backend list into a rotation Vec, repeating each URL `weight` times.
 /// With mode=RoundRobin all weights are ignored and each URL appears exactly once.
 /// With mode=WeightedRoundRobin a backend with weight=3 gets 3 slots in the rotation.
-/// Runtime state for one configured route. A route without its own `ip_rules` uses the global ones.
-fn route_state(r: &RouteConfig, global_ip_rules: Option<&IpRulesConfig>, balancing: BalancingMode, dashboard: &SharedDashboard) -> RouteState {
+/// Runtime state for one configured route. `ip_rules` holds only the route's own
+/// rules; the IP filter falls back to the live global rules when it is `None`.
+fn route_state(r: &RouteConfig, balancing: BalancingMode, dashboard: &SharedDashboard) -> RouteState {
     RouteState {
         config: r.clone(),
         backends: Arc::new(RwLock::new(expand_backends(&r.backends, balancing))),
         counter: AtomicUsize::new(0),
         dashboard: Arc::clone(dashboard),
-        ip_rules: r.ip_rules.as_ref().or(global_ip_rules).map(IpRules::from_config),
+        ip_rules: r.ip_rules.as_ref().map(IpRules::from_config),
     }
 }
 
@@ -371,6 +368,7 @@ fn build_router(
     blocked: Arc<AtomicU64>,
     auth_cfg: Arc<Option<AuthConfig>>,
 ) -> Router {
+    let gate_state = Arc::clone(&state);
     Router::new()
         .fallback(proxy_request)
         .with_state(state)
@@ -378,7 +376,7 @@ fn build_router(
             check_and_inject_request_id(req, next)
         }))
         .layer(from_fn(move |req, next| {
-            ip_filter(req, next, Arc::clone(&ip_rules), Arc::clone(&blocked))
+            ip_filter(req, next, Arc::clone(&gate_state), Arc::clone(&ip_rules), Arc::clone(&blocked))
         }))
         .layer(from_fn(move |req, next| {
             require_auth(req, next, Arc::clone(&auth_cfg))
@@ -400,5 +398,98 @@ pub fn expand_backends(backends: &[BackendConfig], mode: BalancingMode) -> Vec<S
             .iter()
             .flat_map(|b| std::iter::repeat(b.url.clone()).take(b.weight as usize))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{IpRulesConfig, IpRulesMode};
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    const CLIENT: [u8; 4] = [203, 0, 113, 9];
+
+    fn rules(mode: IpRulesMode, cidrs: &[&str]) -> IpRulesConfig {
+        IpRulesConfig { mode, cidrs: cidrs.iter().map(|c| c.to_string()).collect() }
+    }
+
+    fn route(pattern: &str, url: &str, ip_rules: Option<IpRulesConfig>) -> RouteConfig {
+        RouteConfig {
+            match_pattern: Some(pattern.to_string()),
+            backends: vec![BackendConfig { url: url.to_string(), weight: 1, health_path: None }],
+            match_header: None,
+            split: None,
+            label: None,
+            ip_rules,
+        }
+    }
+
+    async fn ok_backend() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(|| async { "ok" });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    struct Gateway {
+        app: Router,
+        global: Arc<ArcSwap<Option<IpRules>>>,
+    }
+
+    /// Builds the gateway the way `main` does: routes via `route_state`, stack via `build_router`.
+    fn gateway(routes: &[RouteConfig], global: Option<IpRulesConfig>, max_body_bytes: Option<usize>) -> Gateway {
+        let dashboard = DashboardState::for_test(vec![]);
+        let state = Arc::new(GateWayState {
+            routes: routes.iter().map(|r| route_state(r, BalancingMode::RoundRobin, &dashboard)).collect(),
+            client: Client::new(),
+            global_dashboard: Arc::clone(&dashboard),
+            balancing: BalancingMode::RoundRobin,
+            rate_limiter: None,
+            max_body_bytes,
+            log_tx: None,
+            failure_threshold: 5,
+        });
+        let global = Arc::new(ArcSwap::from_pointee(global.as_ref().map(IpRules::from_config)));
+        let app = build_router(state, Arc::clone(&global), Arc::new(AtomicU64::new(0)), Arc::new(None));
+        Gateway { app, global }
+    }
+
+    async fn send(app: &Router, path: &str, body: Body) -> StatusCode {
+        let mut request = Request::builder().uri(path).body(body).unwrap();
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::from((CLIENT, 50000))));
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_routes_own_rules_replace_the_global_rules() {
+        let url = ok_backend().await;
+        let routes = [
+            route("/public/*", &url, Some(rules(IpRulesMode::Denylist, &["192.0.2.66/32"]))),
+            route("*", &url, None),
+        ];
+        let gw = gateway(&routes, Some(rules(IpRulesMode::Allowlist, &["10.0.0.0/8"])), None);
+        assert_eq!(send(&gw.app, "/public/page", Body::empty()).await, StatusCode::OK, "own denylist doesn't list the client");
+        assert_eq!(send(&gw.app, "/private", Body::empty()).await, StatusCode::FORBIDDEN, "global allowlist still applies");
+    }
+
+    #[tokio::test]
+    async fn reloading_the_global_rules_reaches_routes_without_their_own() {
+        let url = ok_backend().await;
+        let gw = gateway(&[route("*", &url, None)], Some(rules(IpRulesMode::Denylist, &["203.0.113.9/32"])), None);
+        assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::FORBIDDEN);
+        gw.global.store(Arc::new(None));
+        assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::OK, "still blocked by a stale copy of the old rules");
+    }
+
+    #[tokio::test]
+    async fn route_rules_are_checked_before_the_body_is_read() {
+        let url = ok_backend().await;
+        let routes = [route("*", &url, Some(rules(IpRulesMode::Denylist, &["203.0.113.9/32"])))];
+        let gw = gateway(&routes, None, Some(10));
+        assert_eq!(send(&gw.app, "/upload", Body::from(vec![0u8; 100])).await, StatusCode::FORBIDDEN);
     }
 }

@@ -29,7 +29,8 @@ impl Drop for ConnectionGuard {
 
 /// Resolve the client IP: the left-most `X-Forwarded-For` entry when present
 /// and parseable, otherwise the peer address of the connection itself.
-fn resolve_client_ip(headers: &HeaderMap, extensions: &Extensions) -> Option<IpAddr> {
+/// IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4`) come back as plain IPv4.
+pub fn resolve_client_ip(headers: &HeaderMap, extensions: &Extensions) -> Option<IpAddr> {
     headers
         .get("X-Forwarded-For")
         .and_then(|e| e.to_str().ok())
@@ -41,6 +42,7 @@ fn resolve_client_ip(headers: &HeaderMap, extensions: &Extensions) -> Option<IpA
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|ConnectInfo(addr)| addr.ip())
         })
+        .map(|ip| ip.to_canonical())
 }
 
 /// Main request handler. Matches the request to a route, selects a backend,
@@ -87,14 +89,6 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
 
     let client_ip_addr = resolve_client_ip(&headers, &parts.extensions);
     let client_ip = client_ip_addr.map(|ip| ip.to_string()).unwrap_or_default();
-
-    if let Some(ip_rules) = &route.ip_rules {
-        if let Some(ip) = client_ip_addr {
-            if !ip_rules.is_allowed(ip) {
-                return (StatusCode::FORBIDDEN, "IP address not allowed").into_response();
-            }
-        }
-    }
 
     // Per-IP rate limit
     if let Some(limiter) = &state.rate_limiter {
@@ -278,6 +272,12 @@ mod tests {
     fn resolves_ipv6_peer_address() {
         let got = resolve_client_ip(&HeaderMap::new(), &peer("[2001:db8::1]:52000"));
         assert_eq!(got, Some("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv4_mapped_peer_comes_back_as_ipv4() {
+        let got = resolve_client_ip(&HeaderMap::new(), &peer("[::ffff:192.168.1.5]:52000"));
+        assert_eq!(got, Some("192.168.1.5".parse().unwrap()));
     }
 
     #[test]
