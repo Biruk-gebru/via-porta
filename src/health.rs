@@ -28,28 +28,42 @@ pub fn start_health_checker(
             };
 
             for (url, health_path) in backends_snapshot {
-                let target = format!("{}{}", url, health_path);
-
-                let is_healthy = client
-                    .get(&target)
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-                    .map(|r| r.status().as_u16() < 500)
-                    .unwrap_or(false);
-
-                let mut dash = dashboard.lock().unwrap();
-                let msg = dash.backends.iter_mut().find(|b| b.url == url).and_then(|info| {
-                    info.last_checked = Some(Instant::now());
-                    record_probe(info, is_healthy, Duration::from_secs(cooldown_secs), failure_threshold)
-                });
-                if let Some(msg) = msg {
-                    dash.status_msg = msg;
-                }
+                check_backend(&dashboard, &client, &url, &health_path, Duration::from_secs(cooldown_secs), failure_threshold).await;
             }
         }
     });
 }
+/// Knock on one backend's health endpoint: healthy if it answers below 500 within 2 s.
+async fn probe(client: &Client, url: &str, health_path: &str) -> bool {
+    client
+        .get(format!("{}{}", url, health_path))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .map(|r| r.status().as_u16() < 500)
+        .unwrap_or(false)
+}
+
+/// Probe one backend and apply the result to its health and circuit state.
+pub async fn check_backend(
+    dashboard: &SharedDashboard,
+    client: &Client,
+    url: &str,
+    health_path: &str,
+    cooldown: Duration,
+    failure_threshold: u64,
+) {
+    let ok = probe(client, url, health_path).await;
+    let mut dash = dashboard.lock().unwrap();
+    let msg = dash.backends.iter_mut().find(|b| b.url == url).and_then(|info| {
+        info.last_checked = Some(Instant::now());
+        record_probe(info, ok, cooldown, failure_threshold)
+    });
+    if let Some(msg) = msg {
+        dash.status_msg = msg;
+    }
+}
+
 /// Apply one health probe result to a backend's health flag and circuit state.
 /// An Open circuit ignores probes until its cooldown ends; the first probe after
 /// that is the HalfOpen trial, so no real request is ever sent to test it.

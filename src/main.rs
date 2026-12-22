@@ -192,6 +192,9 @@ async fn main() {
             listen_addr,
             gossip_cfg.seed_nodes.clone(),
             Arc::clone(&dashboard),
+            state.client.clone(),
+            Duration::from_secs(config_data.circuit_breaker.cooldown),
+            config_data.circuit_breaker.failure_threshold,
         ).await;
     }
 
