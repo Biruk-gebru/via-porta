@@ -2,7 +2,7 @@
 
 ## Overview
 
-via-porta is a reverse proxy that sits between clients and backend servers. Incoming requests flow through a middleware stack (rate limiting, auth, IP filtering, request ID injection), get matched to a route, and are forwarded to a healthy backend. A TUI dashboard renders real-time stats on the main thread while Axum serves requests in the background.
+via-porta is a reverse proxy that sits between clients and backend servers. Incoming requests flow through a middleware stack, cheapest check first (IP filtering, per-IP rate limiting, JWT auth, request ID injection), get matched to a route, and are forwarded to a healthy backend. A TUI dashboard renders real-time stats on the main thread while Axum serves requests in the background.
 
 ```
                   config.yaml ──(inotify)──> Config Watcher ──> mpsc channel
@@ -134,7 +134,7 @@ routes:
       - url: "http://127.0.0.1:4000"
 ```
 
-Per-route rules override global rules. IPv6-mapped addresses (e.g. `::ffff:192.168.1.5`) are automatically normalised to IPv4 before matching.
+Per-route rules replace the global rules for that route; routes without their own rules use the global ones, including after a hot reload. Both are checked at the door, before auth and before the body is read. IPv6-mapped addresses (e.g. `::ffff:192.168.1.5`) are automatically normalised to IPv4 before matching.
 
 ### Rate Limiting
 

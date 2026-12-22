@@ -6,7 +6,6 @@ use tokio::sync::mpsc;
 
 use crate::dashboard::{SharedDashboard, CircuitState, DashboardState};
 use crate::config::{BalancingMode, RouteConfig, SplitGroupConfig};
-use crate::rate_limiter::RateLimiter;
 use crate::config::LogRecord;
 use crate::middleware::ip_rules::IpRules;
 
@@ -126,7 +125,6 @@ pub struct GateWayState {
     pub client: Client,
     pub global_dashboard: SharedDashboard,
     pub balancing: BalancingMode,
-    pub rate_limiter: Option<Arc<RateLimiter>>,
     pub max_body_bytes: Option<usize>,
     pub log_tx : Option<mpsc::Sender<LogRecord>>,
     /// Consecutive failed requests that trip a backend's circuit (passive outlier detection).

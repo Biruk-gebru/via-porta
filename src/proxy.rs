@@ -29,7 +29,8 @@ impl Drop for ConnectionGuard {
 
 /// Resolve the client IP: the left-most `X-Forwarded-For` entry when present
 /// and parseable, otherwise the peer address of the connection itself.
-fn resolve_client_ip(headers: &HeaderMap, extensions: &Extensions) -> Option<IpAddr> {
+/// IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4`) come back as plain IPv4.
+pub fn resolve_client_ip(headers: &HeaderMap, extensions: &Extensions) -> Option<IpAddr> {
     headers
         .get("X-Forwarded-For")
         .and_then(|e| e.to_str().ok())
@@ -41,6 +42,7 @@ fn resolve_client_ip(headers: &HeaderMap, extensions: &Extensions) -> Option<IpA
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|ConnectInfo(addr)| addr.ip())
         })
+        .map(|ip| ip.to_canonical())
 }
 
 /// Main request handler. Matches the request to a route, selects a backend,
@@ -87,23 +89,6 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
 
     let client_ip_addr = resolve_client_ip(&headers, &parts.extensions);
     let client_ip = client_ip_addr.map(|ip| ip.to_string()).unwrap_or_default();
-
-    if let Some(ip_rules) = &route.ip_rules {
-        if let Some(ip) = client_ip_addr {
-            if !ip_rules.is_allowed(ip) {
-                return (StatusCode::FORBIDDEN, "IP address not allowed").into_response();
-            }
-        }
-    }
-
-    // Per-IP rate limit
-    if let Some(limiter) = &state.rate_limiter {
-        if let Some(ip_addr) = client_ip_addr {
-            if !limiter.check_and_record(ip_addr) {
-                return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
-            }
-        }
-    }
 
     // Traffic splitting: weighted random group selection if split is configured,
     // otherwise standard load balancing.
@@ -281,6 +266,12 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_mapped_peer_comes_back_as_ipv4() {
+        let got = resolve_client_ip(&HeaderMap::new(), &peer("[::ffff:192.168.1.5]:52000"));
+        assert_eq!(got, Some("192.168.1.5".parse().unwrap()));
+    }
+
+    #[test]
     fn returns_none_without_header_or_peer_address() {
         assert_eq!(resolve_client_ip(&HeaderMap::new(), &Extensions::new()), None);
     }
@@ -311,7 +302,6 @@ mod tests {
             client: reqwest::Client::new(),
             global_dashboard: dashboard,
             balancing: BalancingMode::RoundRobin,
-            rate_limiter: None,
             max_body_bytes: None,
             log_tx: None,
             failure_threshold,

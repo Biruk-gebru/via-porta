@@ -12,21 +12,19 @@ mod persistence;
 mod etcd_config;
 mod gossip;
 
-use crate::balancer::{GateWayState, RouteState};
+use crate::balancer::{GateWayState, RouteState, SharedState};
 use crate::proxy::proxy_request;
 use crate::middleware::ip_rules::{ip_filter, IpRules};
 use crate::middleware::auth::require_auth;
-use crate::config::{Config, BackendConfig, BalancingMode, RouteConfig, LogRecord};
+use crate::config::{AuthConfig, Config, BackendConfig, BalancingMode, RouteConfig, LogRecord};
 use crate::dashboard::{BackendInfo, CircuitState, DashboardState, SharedDashboard};
-use crate::rate_limiter::RateLimiter;
+use crate::rate_limiter::{rate_limit, RateLimiter};
 use crate::middleware::request_id::check_and_inject_request_id;
 use crate::admin::{AdminState, admin_router};
 use axum::Router;
 use axum::routing::get;
 use axum::middleware::from_fn;
-use axum::error_handling::HandleErrorLayer;
 use reqwest::Client;
-use reqwest::StatusCode;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
@@ -34,10 +32,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 use tower_http::trace::TraceLayer;
 use std::time::Duration;
-use tower::limit::RateLimitLayer;
-use tower::ServiceBuilder;
-use tower::buffer::BufferLayer;
-use tower::BoxError;
 use axum_server::tls_rustls::RustlsConfig;
 use arc_swap::ArcSwap;
 
@@ -143,27 +137,14 @@ async fn main() {
             backends: Arc::clone(&backends_lock),
             counter: AtomicUsize::new(0),
             dashboard: Arc::clone(&dashboard),
-            ip_rules: if let Some(ip_rules) = &config_data.ip_rules {
-                Some(IpRules::from_config(ip_rules))
-            } else {
-                None
-            },
+            ip_rules: None,
         }]
     } else {
         let mut route_configs = config_data.routes.clone();
         router::sort_by_specificity(&mut route_configs);
-        route_configs.iter().map(|r| {
-            let urls = expand_backends(&r.backends, config_data.balancing);
-            RouteState {
-                config: r.clone(),
-                backends: Arc::new(RwLock::new(urls)),
-                counter: AtomicUsize::new(0),
-                dashboard: Arc::clone(&dashboard),
-                ip_rules: r.ip_rules.as_ref()
-                    .or(config_data.ip_rules.as_ref())
-                    .map(IpRules::from_config),
-            }
-        }).collect()
+        route_configs.iter()
+            .map(|r| route_state(r, config_data.balancing, &dashboard))
+            .collect()
     };
 
     // Channel for config watcher
@@ -184,7 +165,6 @@ async fn main() {
             },
         global_dashboard: Arc::clone(&dashboard),
         balancing: config_data.balancing,
-        rate_limiter: rate_limiter.clone(),
         max_body_bytes,
         log_tx: Some(log_tx),
         failure_threshold: config_data.circuit_breaker.failure_threshold,
@@ -200,7 +180,7 @@ async fn main() {
     );
 
     // Purge stale IP rate-limit entries every 60s
-    if let Some(limiter_arc) = rate_limiter {
+    if let Some(limiter_arc) = rate_limiter.clone() {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -304,24 +284,7 @@ async fn main() {
         Arc::clone(&dash.blocked_requests)
     };
 
-    let app = Router::new()
-        .fallback(proxy_request)
-        .with_state(state)
-        .layer(from_fn(move |req, next| {
-            check_and_inject_request_id(req, next)
-        }))
-        .layer(from_fn(move |req, next| {
-            ip_filter(req, next, Arc::clone(&ip_rules_arc), Arc::clone(&blocked_counter))
-        }))
-        .layer(from_fn(move |req, next| {
-            require_auth(req, next, Arc::clone(&auth_cfg))
-        }))
-        // WHY REDANDAT?
-        // .layer(ServiceBuilder::new()
-        //     .layer(HandleErrorLayer::new(|_: BoxError| async {StatusCode::SERVICE_UNAVAILABLE}))
-        //     .layer(BufferLayer::new(1024))
-        //     .layer(RateLimitLayer::new(100, Duration::from_secs(1))))
-        .layer(TraceLayer::new_for_http());
+    let app = build_router(state, ip_rules_arc, blocked_counter, rate_limiter, auth_cfg);
 
     let record_handle = metrics_exporter_prometheus::PrometheusBuilder::new().install_recorder().expect("Failed to install Prometheus recorder");
         
@@ -378,6 +341,42 @@ async fn main() {
 /// Expands a backend list into a rotation Vec, repeating each URL `weight` times.
 /// With mode=RoundRobin all weights are ignored and each URL appears exactly once.
 /// With mode=WeightedRoundRobin a backend with weight=3 gets 3 slots in the rotation.
+/// Runtime state for one configured route. `ip_rules` holds only the route's own
+/// rules; the IP filter falls back to the live global rules when it is `None`.
+fn route_state(r: &RouteConfig, balancing: BalancingMode, dashboard: &SharedDashboard) -> RouteState {
+    RouteState {
+        config: r.clone(),
+        backends: Arc::new(RwLock::new(expand_backends(&r.backends, balancing))),
+        counter: AtomicUsize::new(0),
+        dashboard: Arc::clone(dashboard),
+        ip_rules: r.ip_rules.as_ref().map(IpRules::from_config),
+    }
+}
+
+/// The proxy's middleware stack. Layers wrap from the bottom up, so the last
+/// `.layer` is the first to see a request.
+fn build_router(
+    state: SharedState,
+    ip_rules: Arc<ArcSwap<Option<IpRules>>>,
+    blocked: Arc<AtomicU64>,
+    limiter: Option<Arc<RateLimiter>>,
+    auth_cfg: Arc<Option<AuthConfig>>,
+) -> Router {
+    let gate_state = Arc::clone(&state);
+    // Runs top to bottom on the way in: trace, IP rules, rate limit, auth, request id,
+    // then the proxy. The cheapest ways to say no come first.
+    Router::new()
+        .fallback(proxy_request)
+        .with_state(state)
+        .layer(from_fn(check_and_inject_request_id))
+        .layer(from_fn(move |req, next| require_auth(req, next, Arc::clone(&auth_cfg))))
+        .layer(from_fn(move |req, next| rate_limit(req, next, limiter.clone())))
+        .layer(from_fn(move |req, next| {
+            ip_filter(req, next, Arc::clone(&gate_state), Arc::clone(&ip_rules), Arc::clone(&blocked))
+        }))
+        .layer(TraceLayer::new_for_http())
+}
+
 pub fn expand_backends(backends: &[BackendConfig], mode: BalancingMode) -> Vec<String> {
     match mode {
         BalancingMode::RoundRobin | BalancingMode::LeastConnections | BalancingMode::IpHash => {
@@ -387,5 +386,117 @@ pub fn expand_backends(backends: &[BackendConfig], mode: BalancingMode) -> Vec<S
             .iter()
             .flat_map(|b| std::iter::repeat(b.url.clone()).take(b.weight as usize))
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{IpRulesConfig, IpRulesMode};
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    const CLIENT: [u8; 4] = [203, 0, 113, 9];
+
+    fn rules(mode: IpRulesMode, cidrs: &[&str]) -> IpRulesConfig {
+        IpRulesConfig { mode, cidrs: cidrs.iter().map(|c| c.to_string()).collect() }
+    }
+
+    fn route(pattern: &str, url: &str, ip_rules: Option<IpRulesConfig>) -> RouteConfig {
+        RouteConfig {
+            match_pattern: Some(pattern.to_string()),
+            backends: vec![BackendConfig { url: url.to_string(), weight: 1, health_path: None }],
+            match_header: None,
+            split: None,
+            label: None,
+            ip_rules,
+        }
+    }
+
+    async fn ok_backend() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(|| async { "ok" });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    struct Gateway {
+        app: Router,
+        global: Arc<ArcSwap<Option<IpRules>>>,
+    }
+
+    fn gateway(routes: &[RouteConfig], global: Option<IpRulesConfig>, max_body_bytes: Option<usize>) -> Gateway {
+        gateway_with(routes, global, max_body_bytes, None, None)
+    }
+
+    /// Builds the gateway the way `main` does: routes via `route_state`, stack via `build_router`.
+    fn gateway_with(
+        routes: &[RouteConfig],
+        global: Option<IpRulesConfig>,
+        max_body_bytes: Option<usize>,
+        rate_limiter: Option<Arc<RateLimiter>>,
+        auth: Option<AuthConfig>,
+    ) -> Gateway {
+        let dashboard = DashboardState::for_test(vec![]);
+        let state = Arc::new(GateWayState {
+            routes: routes.iter().map(|r| route_state(r, BalancingMode::RoundRobin, &dashboard)).collect(),
+            client: Client::new(),
+            global_dashboard: Arc::clone(&dashboard),
+            balancing: BalancingMode::RoundRobin,
+            max_body_bytes,
+            log_tx: None,
+            failure_threshold: 5,
+        });
+        let global = Arc::new(ArcSwap::from_pointee(global.as_ref().map(IpRules::from_config)));
+        let app = build_router(state, Arc::clone(&global), Arc::new(AtomicU64::new(0)), rate_limiter, Arc::new(auth));
+        Gateway { app, global }
+    }
+
+    async fn send(app: &Router, path: &str, body: Body) -> StatusCode {
+        let mut request = Request::builder().uri(path).body(body).unwrap();
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::from((CLIENT, 50000))));
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn a_routes_own_rules_replace_the_global_rules() {
+        let url = ok_backend().await;
+        let routes = [
+            route("/public/*", &url, Some(rules(IpRulesMode::Denylist, &["192.0.2.66/32"]))),
+            route("*", &url, None),
+        ];
+        let gw = gateway(&routes, Some(rules(IpRulesMode::Allowlist, &["10.0.0.0/8"])), None);
+        assert_eq!(send(&gw.app, "/public/page", Body::empty()).await, StatusCode::OK, "own denylist doesn't list the client");
+        assert_eq!(send(&gw.app, "/private", Body::empty()).await, StatusCode::FORBIDDEN, "global allowlist still applies");
+    }
+
+    #[tokio::test]
+    async fn reloading_the_global_rules_reaches_routes_without_their_own() {
+        let url = ok_backend().await;
+        let gw = gateway(&[route("*", &url, None)], Some(rules(IpRulesMode::Denylist, &["203.0.113.9/32"])), None);
+        assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::FORBIDDEN);
+        gw.global.store(Arc::new(None));
+        assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::OK, "still blocked by a stale copy of the old rules");
+    }
+
+    #[tokio::test]
+    async fn route_rules_are_checked_before_the_body_is_read() {
+        let url = ok_backend().await;
+        let routes = [route("*", &url, Some(rules(IpRulesMode::Denylist, &["203.0.113.9/32"])))];
+        let gw = gateway(&routes, None, Some(10));
+        assert_eq!(send(&gw.app, "/upload", Body::from(vec![0u8; 100])).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_rate_limit_answers_before_any_token_is_checked() {
+        let url = ok_backend().await;
+        let auth = AuthConfig { secret: "test-secret".to_string(), required_claims: None, issuer: None };
+        let limiter = Arc::new(RateLimiter::new(1, 60));
+        let gw = gateway_with(&[route("*", &url, None)], None, None, Some(limiter), Some(auth));
+        assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::TOO_MANY_REQUESTS, "token checked before the limit");
     }
 }

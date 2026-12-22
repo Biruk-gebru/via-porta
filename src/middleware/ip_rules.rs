@@ -1,14 +1,17 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use axum::extract::{ConnectInfo, Request};
+use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use ipnetwork::IpNetwork;
 use arc_swap::ArcSwap;
 
+use crate::balancer::SharedState;
 use crate::config::{IpRulesConfig, IpRulesMode};
+use crate::proxy::resolve_client_ip;
+use crate::router::match_route;
 
 /// Pre-parsed CIDR rules for IP allowlist/denylist filtering.
 pub struct IpRules {
@@ -40,33 +43,25 @@ impl IpRules {
     }
 }
 
-/// Middleware that checks the client IP against the current IP rules.
-/// Increments the blocked counter on rejection.
-pub async fn ip_filter(request: Request, next: Next, rules: Arc<ArcSwap<Option<IpRules>>>, blocked: Arc<AtomicU64>) -> impl IntoResponse {
-    let loaded = rules.load();
-    let Some(ref rules) = **loaded else {
+/// Middleware that checks the client IP before anything expensive runs. A request is
+/// checked against its route's own rules if the route has any, otherwise against the
+/// live global rules. Increments the blocked counter on rejection.
+pub async fn ip_filter(
+    request: Request,
+    next: Next,
+    state: SharedState,
+    global: Arc<ArcSwap<Option<IpRules>>>,
+    blocked: Arc<AtomicU64>,
+) -> impl IntoResponse {
+    let global = global.load();
+    let route = state.routes.iter().find(|r| match_route(&r.config, request.uri().path(), request.headers()));
+    let Some(rules) = route.and_then(|r| r.ip_rules.as_ref()).or((**global).as_ref()) else {
         return next.run(request).await;
     };
 
-    let frowarded_ip: Option<IpAddr> = request
-        .headers()
-        .get("X-Forwarded-For")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .and_then(|s| s.trim().parse().ok());
-        
-    let socket_ip: Option<IpAddr> = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-
-    let mut client_ip = match frowarded_ip.or(socket_ip) {
-        Some(ip) => ip,
-        None => {return (StatusCode::INTERNAL_SERVER_ERROR, "Could not determine client IP").into_response();}
+    let Some(client_ip) = resolve_client_ip(request.headers(), request.extensions()) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Could not determine client IP").into_response();
     };
-
-    if let IpAddr::V6(v6) = client_ip {
-        if let Some(v4) = v6.to_ipv4_mapped() {
-            client_ip = IpAddr::V4(v4);
-        }
-    }
 
     if !rules.is_allowed(client_ip) {
         blocked.fetch_add(1, Ordering::Relaxed);
