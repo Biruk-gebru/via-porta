@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-use crate::proxy::resolve_client_ip;
+use crate::middleware::client_ip::ClientIp;
 
 /// Sliding window of request timestamps for a single IP.
 pub struct RateBucket {
@@ -73,7 +73,7 @@ impl RateLimiter {
 /// the IP filter and before auth, so a flood is turned away before any token is checked.
 pub async fn rate_limit(request: Request, next: Next, limiter: Option<Arc<RateLimiter>>) -> Response {
     if let Some(limiter) = &limiter {
-        if let Some(ip) = resolve_client_ip(request.headers(), request.extensions()) {
+        if let Some(&ClientIp(ip)) = request.extensions().get::<ClientIp>() {
             if !limiter.check_and_record(ip) {
                 return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
             }

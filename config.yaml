@@ -43,6 +43,12 @@ routes:
     backends:
       - url: "http://127.0.0.1:4003"
 
+# Proxies in front of via-porta (e.g. Cloudflare, your load balancer) allowed to tell it
+# the client's real address through X-Forwarded-For. Leave empty to trust nobody: the
+# header is then ignored and the connection's own address is used.
+trusted_proxies: []
+#  - "173.245.48.0/20"
+
 rate_limit:
   requests: 100
   window_secs: 1

@@ -126,6 +126,10 @@ pub struct Config {
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
     pub ip_rules: Option<IpRulesConfig>,
+    /// Proxies (CIDRs) allowed to tell us the client's address via X-Forwarded-For.
+    /// Empty means trust nobody: the header is ignored and the peer address is used.
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     pub rate_limit: Option<RateLimitConfig>,
     pub max_body_size_mb: Option<u64>,
     pub access_log: Option<AccessLogConfig>,

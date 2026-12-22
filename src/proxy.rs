@@ -3,9 +3,6 @@ use axum::extract::Request as AxumRequest;
 use axum::http::StatusCode;
 use axum::body::Body;
 use axum::extract::State;
-use axum::extract::ConnectInfo;
-use axum::http::{Extensions, HeaderMap};
-use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Instant;
@@ -17,6 +14,7 @@ use metrics::{gauge, counter, histogram};
 use crate::balancer::SharedState;
 use crate::config::LogRecord;
 use crate::dashboard::RequestLog;
+use crate::middleware::client_ip::ClientIp;
 
 /// RAII guard that decrements a backend's active connection count on drop.
 struct ConnectionGuard(Arc<AtomicI64>, String);
@@ -25,24 +23,6 @@ impl Drop for ConnectionGuard {
         self.0.fetch_sub(1, Ordering::Relaxed);
         gauge!("active_connections", "backend" => self.1.clone()).set(self.0.load(Ordering::Relaxed) as f64);
     }
-}
-
-/// Resolve the client IP: the left-most `X-Forwarded-For` entry when present
-/// and parseable, otherwise the peer address of the connection itself.
-/// IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4`) come back as plain IPv4.
-pub fn resolve_client_ip(headers: &HeaderMap, extensions: &Extensions) -> Option<IpAddr> {
-    headers
-        .get("X-Forwarded-For")
-        .and_then(|e| e.to_str().ok())
-        .and_then(|e| e.split(',').next())
-        .map(str::trim)
-        .and_then(|e| e.parse::<IpAddr>().ok())
-        .or_else(|| {
-            extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ConnectInfo(addr)| addr.ip())
-        })
-        .map(|ip| ip.to_canonical())
 }
 
 /// Main request handler. Matches the request to a route, selects a backend,
@@ -87,8 +67,7 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "Body too large").into_response(),
     };
 
-    let client_ip_addr = resolve_client_ip(&headers, &parts.extensions);
-    let client_ip = client_ip_addr.map(|ip| ip.to_string()).unwrap_or_default();
+    let client_ip = parts.extensions.get::<ClientIp>().map(|ClientIp(ip)| ip.to_string()).unwrap_or_default();
 
     // Traffic splitting: weighted random group selection if split is configured,
     // otherwise standard load balancing.
@@ -221,60 +200,6 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
-
-    fn peer(addr: &str) -> Extensions {
-        let mut ext = Extensions::new();
-        ext.insert(ConnectInfo(addr.parse::<SocketAddr>().unwrap()));
-        ext
-    }
-
-    fn xff(value: &str) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        h.insert("X-Forwarded-For", HeaderValue::from_str(value).unwrap());
-        h
-    }
-
-    #[test]
-    fn falls_back_to_peer_address_when_header_absent() {
-        let got = resolve_client_ip(&HeaderMap::new(), &peer("203.0.113.9:52000"));
-        assert_eq!(got, Some("203.0.113.9".parse().unwrap()));
-    }
-
-    #[test]
-    fn forwarded_header_wins_over_peer_address() {
-        let got = resolve_client_ip(&xff("198.51.100.2"), &peer("203.0.113.9:52000"));
-        assert_eq!(got, Some("198.51.100.2".parse().unwrap()));
-    }
-
-    #[test]
-    fn takes_left_most_entry_of_a_forwarded_chain() {
-        let got = resolve_client_ip(&xff("198.51.100.2, 10.0.0.1, 10.0.0.2"), &peer("203.0.113.9:52000"));
-        assert_eq!(got, Some("198.51.100.2".parse().unwrap()));
-    }
-
-    #[test]
-    fn unparseable_forwarded_header_falls_back_to_peer_address() {
-        let got = resolve_client_ip(&xff("not-an-ip"), &peer("203.0.113.9:52000"));
-        assert_eq!(got, Some("203.0.113.9".parse().unwrap()));
-    }
-
-    #[test]
-    fn resolves_ipv6_peer_address() {
-        let got = resolve_client_ip(&HeaderMap::new(), &peer("[2001:db8::1]:52000"));
-        assert_eq!(got, Some("2001:db8::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn ipv4_mapped_peer_comes_back_as_ipv4() {
-        let got = resolve_client_ip(&HeaderMap::new(), &peer("[::ffff:192.168.1.5]:52000"));
-        assert_eq!(got, Some("192.168.1.5".parse().unwrap()));
-    }
-
-    #[test]
-    fn returns_none_without_header_or_peer_address() {
-        assert_eq!(resolve_client_ip(&HeaderMap::new(), &Extensions::new()), None);
-    }
 
     use crate::balancer::{GateWayState, RouteState};
     use crate::config::{BalancingMode, RouteConfig};

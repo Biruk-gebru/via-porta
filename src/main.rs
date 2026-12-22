@@ -14,7 +14,9 @@ mod gossip;
 
 use crate::balancer::{GateWayState, RouteState, SharedState};
 use crate::proxy::proxy_request;
-use crate::middleware::ip_rules::{ip_filter, IpRules};
+use crate::middleware::client_ip::identify_client;
+use crate::middleware::ip_rules::{ip_filter, parse_cidrs, IpRules};
+use ipnetwork::IpNetwork;
 use crate::middleware::auth::require_auth;
 use crate::config::{AuthConfig, Config, BackendConfig, BalancingMode, RouteConfig, LogRecord};
 use crate::dashboard::{BackendInfo, CircuitState, DashboardState, SharedDashboard};
@@ -284,7 +286,8 @@ async fn main() {
         Arc::clone(&dash.blocked_requests)
     };
 
-    let app = build_router(state, ip_rules_arc, blocked_counter, rate_limiter, auth_cfg);
+    let trusted_proxies = Arc::new(parse_cidrs(&config_data.trusted_proxies));
+    let app = build_router(state, ip_rules_arc, blocked_counter, rate_limiter, auth_cfg, trusted_proxies);
 
     let record_handle = metrics_exporter_prometheus::PrometheusBuilder::new().install_recorder().expect("Failed to install Prometheus recorder");
         
@@ -361,10 +364,11 @@ fn build_router(
     blocked: Arc<AtomicU64>,
     limiter: Option<Arc<RateLimiter>>,
     auth_cfg: Arc<Option<AuthConfig>>,
+    trusted_proxies: Arc<Vec<IpNetwork>>,
 ) -> Router {
     let gate_state = Arc::clone(&state);
-    // Runs top to bottom on the way in: trace, IP rules, rate limit, auth, request id,
-    // then the proxy. The cheapest ways to say no come first.
+    // Runs top to bottom on the way in: trace, identify the client, IP rules, rate limit,
+    // auth, request id, then the proxy. The cheapest ways to say no come first.
     Router::new()
         .fallback(proxy_request)
         .with_state(state)
@@ -374,6 +378,7 @@ fn build_router(
         .layer(from_fn(move |req, next| {
             ip_filter(req, next, Arc::clone(&gate_state), Arc::clone(&ip_rules), Arc::clone(&blocked))
         }))
+        .layer(from_fn(move |req, next| identify_client(req, next, Arc::clone(&trusted_proxies))))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -429,7 +434,7 @@ mod tests {
     }
 
     fn gateway(routes: &[RouteConfig], global: Option<IpRulesConfig>, max_body_bytes: Option<usize>) -> Gateway {
-        gateway_with(routes, global, max_body_bytes, None, None)
+        gateway_with(routes, global, max_body_bytes, None, None, &[])
     }
 
     /// Builds the gateway the way `main` does: routes via `route_state`, stack via `build_router`.
@@ -439,6 +444,7 @@ mod tests {
         max_body_bytes: Option<usize>,
         rate_limiter: Option<Arc<RateLimiter>>,
         auth: Option<AuthConfig>,
+        trusted_proxies: &[&str],
     ) -> Gateway {
         let dashboard = DashboardState::for_test(vec![]);
         let state = Arc::new(GateWayState {
@@ -451,14 +457,37 @@ mod tests {
             failure_threshold: 5,
         });
         let global = Arc::new(ArcSwap::from_pointee(global.as_ref().map(IpRules::from_config)));
-        let app = build_router(state, Arc::clone(&global), Arc::new(AtomicU64::new(0)), rate_limiter, Arc::new(auth));
+        let trusted = trusted_proxies.iter().map(|c| c.parse().unwrap()).collect();
+        let app = build_router(state, Arc::clone(&global), Arc::new(AtomicU64::new(0)), rate_limiter, Arc::new(auth), Arc::new(trusted));
         Gateway { app, global }
     }
 
     async fn send(app: &Router, path: &str, body: Body) -> StatusCode {
+        send_as(app, path, body, CLIENT, None).await.0
+    }
+
+    /// Sends from `peer`, optionally with an `X-Forwarded-For` header; returns the status and body.
+    async fn send_as(app: &Router, path: &str, body: Body, peer: [u8; 4], xff: Option<&str>) -> (StatusCode, String) {
         let mut request = Request::builder().uri(path).body(body).unwrap();
-        request.extensions_mut().insert(ConnectInfo(SocketAddr::from((CLIENT, 50000))));
-        app.clone().oneshot(request).await.unwrap().status()
+        request.extensions_mut().insert(ConnectInfo(SocketAddr::from((peer, 50000))));
+        if let Some(xff) = xff {
+            request.headers_mut().insert("X-Forwarded-For", xff.parse().unwrap());
+        }
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    /// A backend that answers with the `X-Forwarded-For` it received.
+    async fn xff_echo_backend() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+            headers.get("X-Forwarded-For").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default()
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
     }
 
     #[tokio::test]
@@ -495,8 +524,56 @@ mod tests {
         let url = ok_backend().await;
         let auth = AuthConfig { secret: "test-secret".to_string(), required_claims: None, issuer: None };
         let limiter = Arc::new(RateLimiter::new(1, 60));
-        let gw = gateway_with(&[route("*", &url, None)], None, None, Some(limiter), Some(auth));
+        let gw = gateway_with(&[route("*", &url, None)], None, None, Some(limiter), Some(auth), &[]);
         assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::UNAUTHORIZED);
         assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::TOO_MANY_REQUESTS, "token checked before the limit");
+    }
+
+    #[tokio::test]
+    async fn a_forged_forwarded_header_cannot_dodge_the_rate_limit() {
+        let url = ok_backend().await;
+        let gw = gateway_with(&[route("*", &url, None)], None, None, Some(Arc::new(RateLimiter::new(1, 60))), None, &[]);
+        let (first, _) = send_as(&gw.app, "/x", Body::empty(), CLIENT, Some("198.51.100.1")).await;
+        let (second, _) = send_as(&gw.app, "/x", Body::empty(), CLIENT, Some("198.51.100.2")).await;
+        assert_eq!(first, StatusCode::OK);
+        assert_eq!(second, StatusCode::TOO_MANY_REQUESTS, "a new fake IP got a fresh budget");
+    }
+
+    #[tokio::test]
+    async fn a_forged_forwarded_header_cannot_get_through_an_allowlist() {
+        let url = ok_backend().await;
+        let gw = gateway(&[route("*", &url, None)], Some(rules(IpRulesMode::Allowlist, &["10.0.0.0/8"])), None);
+        let (status, _) = send_as(&gw.app, "/admin", Body::empty(), CLIENT, Some("10.0.0.1")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "claimed to be 10.0.0.1 and got in");
+    }
+
+    #[tokio::test]
+    async fn the_backend_sees_the_real_client_address() {
+        let url = xff_echo_backend().await;
+        let gw = gateway(&[route("*", &url, None)], None, None);
+        let (_, seen) = send_as(&gw.app, "/x", Body::empty(), CLIENT, Some("10.0.0.1")).await;
+        assert_eq!(seen, "203.0.113.9", "backend was handed the forged header");
+    }
+
+    const CLOUDFLARE_EDGE: [u8; 4] = [173, 245, 48, 5];
+
+    #[tokio::test]
+    async fn behind_a_trusted_proxy_each_real_client_gets_its_own_limit() {
+        let url = ok_backend().await;
+        let limiter = Some(Arc::new(RateLimiter::new(1, 60)));
+        let gw = gateway_with(&[route("*", &url, None)], None, None, limiter, None, &["173.245.48.0/20"]);
+        let (a, _) = send_as(&gw.app, "/x", Body::empty(), CLOUDFLARE_EDGE, Some("198.51.100.1")).await;
+        let (b, _) = send_as(&gw.app, "/x", Body::empty(), CLOUDFLARE_EDGE, Some("198.51.100.2")).await;
+        let (a_again, _) = send_as(&gw.app, "/x", Body::empty(), CLOUDFLARE_EDGE, Some("10.9.9.9, 198.51.100.1")).await;
+        assert_eq!((a, b), (StatusCode::OK, StatusCode::OK), "two visitors behind the proxy share one budget");
+        assert_eq!(a_again, StatusCode::TOO_MANY_REQUESTS, "a forged entry in front gave visitor A a new budget");
+    }
+
+    #[tokio::test]
+    async fn behind_a_trusted_proxy_the_backend_gets_the_full_chain() {
+        let url = xff_echo_backend().await;
+        let gw = gateway_with(&[route("*", &url, None)], None, None, None, None, &["173.245.48.0/20"]);
+        let (_, seen) = send_as(&gw.app, "/x", Body::empty(), CLOUDFLARE_EDGE, Some("198.51.100.2")).await;
+        assert_eq!(seen, "198.51.100.2, 173.245.48.5");
     }
 }

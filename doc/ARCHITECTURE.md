@@ -136,6 +136,17 @@ routes:
 
 Per-route rules replace the global rules for that route; routes without their own rules use the global ones, including after a hot reload. Both are checked at the door, before auth and before the body is read. IPv6-mapped addresses (e.g. `::ffff:192.168.1.5`) are automatically normalised to IPv4 before matching.
 
+### Client IP and trusted proxies
+
+```yaml
+trusted_proxies:
+  - "173.245.48.0/20"   # e.g. Cloudflare
+```
+
+IP rules, rate limiting and `ip_hash` all key on the client IP, worked out once at the door. The connection's peer address is the client unless the peer is in `trusted_proxies`. Only then is `X-Forwarded-For` read, right to left, skipping trusted hops; the first address that isn't a trusted proxy is the client, and anything left of it (which the client could have written) is ignored. With `trusted_proxies` empty, the default, the header is never read.
+
+Before forwarding, via-porta rewrites `X-Forwarded-For` for the backend: from an untrusted peer it is replaced with the peer address, from a trusted proxy the peer address is appended.
+
 ### Rate Limiting
 
 ```yaml

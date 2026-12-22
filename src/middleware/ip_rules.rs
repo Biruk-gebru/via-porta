@@ -10,8 +10,19 @@ use arc_swap::ArcSwap;
 
 use crate::balancer::SharedState;
 use crate::config::{IpRulesConfig, IpRulesMode};
-use crate::proxy::resolve_client_ip;
+use crate::middleware::client_ip::ClientIp;
 use crate::router::match_route;
+
+/// Parse CIDR strings, skipping (and reporting) any that are malformed.
+pub fn parse_cidrs(cidrs: &[String]) -> Vec<IpNetwork> {
+    cidrs.iter()
+        .filter_map(|s| {
+            s.parse::<IpNetwork>()
+            .map_err(|e| eprintln!("Bad CIDR '{}': {}", s, e))
+            .ok()
+        })
+        .collect()
+}
 
 /// Pre-parsed CIDR rules for IP allowlist/denylist filtering.
 pub struct IpRules {
@@ -21,16 +32,9 @@ pub struct IpRules {
 
 impl IpRules {
     pub fn from_config(cfg: &IpRulesConfig) -> Self {
-        let networks = cfg.cidrs.iter()
-            .filter_map(|s| {
-                s.parse::<IpNetwork>()
-                .map_err(|e| eprintln!("Bad CIDR '{}': {}", s, e))
-                .ok()
-            })
-            .collect();
         IpRules {
             mode: cfg.mode.clone(),
-            networks,
+            networks: parse_cidrs(&cfg.cidrs),
         }
     }
 
@@ -59,7 +63,7 @@ pub async fn ip_filter(
         return next.run(request).await;
     };
 
-    let Some(client_ip) = resolve_client_ip(request.headers(), request.extensions()) else {
+    let Some(&ClientIp(client_ip)) = request.extensions().get::<ClientIp>() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "Could not determine client IP").into_response();
     };
 
