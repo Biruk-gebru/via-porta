@@ -129,15 +129,14 @@ pub struct GateWayState {
     pub rate_limiter: Option<Arc<RateLimiter>>,
     pub max_body_bytes: Option<usize>,
     pub log_tx : Option<mpsc::Sender<LogRecord>>,
+    /// Consecutive failed requests that trip a backend's circuit (passive outlier detection).
+    pub failure_threshold: u64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dashboard::{BackendInfo, DashboardState};
-    use std::collections::VecDeque;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicU64;
     use std::time::Instant;
 
     const STABLE: &str = "http://127.0.0.1:4000";
@@ -148,19 +147,7 @@ mod tests {
     }
 
     fn route(backends: Vec<BackendInfo>) -> RouteState {
-        let dashboard = Arc::new(Mutex::new(DashboardState {
-            backends,
-            recent_request: VecDeque::new(),
-            total_request: 0,
-            status_msg: String::new(),
-            health_check_interval_secs: 5,
-            selected_backend: 0,
-            pinned_backend: None,
-            current_tab: 0,
-            search_mode: false,
-            search_query: String::new(),
-            blocked_requests: Arc::new(AtomicU64::new(0)),
-        }));
+        let dashboard = DashboardState::for_test(backends);
         RouteState {
             config: RouteConfig {
                 match_pattern: Some("/api/*".to_string()),

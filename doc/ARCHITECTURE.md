@@ -94,7 +94,7 @@ circuit_breaker:
   cooldown: 30
 ```
 
-A background tokio task pings each backend's health path every N seconds. After `failure_threshold` consecutive failures, the circuit trips to Open (no traffic). After `cooldown` seconds it enters HalfOpen and sends one probe request. Success closes the circuit; failure re-opens it.
+A background tokio task pings each backend's health path every N seconds. After `failure_threshold` consecutive failures, the circuit trips to Open (no traffic). After `cooldown` seconds it enters HalfOpen and sends one probe request. Success closes the circuit; failure re-opens it. Real traffic counts too (passive outlier detection): `failure_threshold` proxied requests in a row that fail with a 5xx or a connection error also trip the circuit to Open, and the health checker takes it from there.
 
 | State | Traffic | Next transition |
 |-------|---------|----------------|

@@ -111,6 +111,7 @@ async fn main() {
                 last_checked: None,
                 circuit_state: saved.map_or(CircuitState::Closed, |s| CircuitState::from_db_string(&s.circuit_state)),
                 failed_count: saved.map_or(0, |s| s.failed_count as u64),
+                consecutive_errors: 0,
                 manually_disabled: false,
                 active_connections: Arc::new(AtomicI64::new(0)),
                 route_label: label,
@@ -186,6 +187,7 @@ async fn main() {
         rate_limiter: rate_limiter.clone(),
         max_body_bytes,
         log_tx: Some(log_tx),
+        failure_threshold: config_data.circuit_breaker.failure_threshold,
     });
 
     // Start the health checker
@@ -253,6 +255,7 @@ async fn main() {
                             last_checked: None,
                             circuit_state: CircuitState::Closed,
                             failed_count: 0,
+                            consecutive_errors: 0,
                             manually_disabled: false,
                             active_connections: Arc::new(AtomicI64::new(0)),
                             route_label: "reloaded".to_string(),

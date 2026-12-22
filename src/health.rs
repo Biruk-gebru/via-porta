@@ -82,6 +82,24 @@ fn record_probe(info: &mut BackendInfo, probe_ok: bool, cooldown: Duration, fail
     }
 }
 
+/// Passive outlier detection: count a real request's outcome against its backend.
+/// `failure_threshold` failures in a row trip a Closed circuit Open, and from there the
+/// health checker owns the cooldown and the trial, the same as a probe-tripped circuit.
+pub fn record_request(info: &mut BackendInfo, ok: bool, failure_threshold: u64) -> Option<String> {
+    if ok {
+        info.consecutive_errors = 0;
+        return None;
+    }
+    info.consecutive_errors += 1;
+    if info.circuit_state != CircuitState::Closed || info.consecutive_errors < failure_threshold {
+        return None;
+    }
+    info.consecutive_errors = 0;
+    info.is_healthy = false;
+    info.circuit_state = CircuitState::Open { tripped_at: Instant::now() };
+    Some(format!("⚡ {} tripped by {} failed requests -circuit Open", info.url, failure_threshold))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +148,28 @@ mod tests {
             CircuitState::Open { tripped_at } => assert!(tripped_at.elapsed() < Duration::from_secs(1)),
             other => panic!("expected a fresh Open, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn a_good_request_resets_the_failure_run() {
+        let mut b = BackendInfo::for_test("http://127.0.0.1:4001", CircuitState::Closed);
+        for _ in 0..THRESHOLD - 1 {
+            record_request(&mut b, false, THRESHOLD);
+        }
+        record_request(&mut b, true, THRESHOLD);
+        for _ in 0..THRESHOLD - 1 {
+            record_request(&mut b, false, THRESHOLD);
+        }
+        assert_eq!(b.circuit_state, CircuitState::Closed);
+    }
+
+    #[test]
+    fn failed_requests_do_not_reset_an_open_cooldown() {
+        let mut b = tripped(Duration::from_secs(20));
+        let before = match b.circuit_state { CircuitState::Open { tripped_at } => tripped_at, _ => unreachable!() };
+        for _ in 0..THRESHOLD {
+            record_request(&mut b, false, THRESHOLD);
+        }
+        assert!(matches!(b.circuit_state, CircuitState::Open { tripped_at } if tripped_at == before));
     }
 }
