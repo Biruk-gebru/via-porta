@@ -12,11 +12,11 @@ mod persistence;
 mod etcd_config;
 mod gossip;
 
-use crate::balancer::{GateWayState, RouteState};
+use crate::balancer::{GateWayState, RouteState, SharedState};
 use crate::proxy::proxy_request;
 use crate::middleware::ip_rules::{ip_filter, IpRules};
 use crate::middleware::auth::require_auth;
-use crate::config::{Config, BackendConfig, BalancingMode, RouteConfig, LogRecord};
+use crate::config::{AuthConfig, Config, BackendConfig, BalancingMode, IpRulesConfig, RouteConfig, LogRecord};
 use crate::dashboard::{BackendInfo, CircuitState, DashboardState, SharedDashboard};
 use crate::rate_limiter::RateLimiter;
 use crate::middleware::request_id::check_and_inject_request_id;
@@ -152,18 +152,9 @@ async fn main() {
     } else {
         let mut route_configs = config_data.routes.clone();
         router::sort_by_specificity(&mut route_configs);
-        route_configs.iter().map(|r| {
-            let urls = expand_backends(&r.backends, config_data.balancing);
-            RouteState {
-                config: r.clone(),
-                backends: Arc::new(RwLock::new(urls)),
-                counter: AtomicUsize::new(0),
-                dashboard: Arc::clone(&dashboard),
-                ip_rules: r.ip_rules.as_ref()
-                    .or(config_data.ip_rules.as_ref())
-                    .map(IpRules::from_config),
-            }
-        }).collect()
+        route_configs.iter()
+            .map(|r| route_state(r, config_data.ip_rules.as_ref(), config_data.balancing, &dashboard))
+            .collect()
     };
 
     // Channel for config watcher
@@ -304,24 +295,7 @@ async fn main() {
         Arc::clone(&dash.blocked_requests)
     };
 
-    let app = Router::new()
-        .fallback(proxy_request)
-        .with_state(state)
-        .layer(from_fn(move |req, next| {
-            check_and_inject_request_id(req, next)
-        }))
-        .layer(from_fn(move |req, next| {
-            ip_filter(req, next, Arc::clone(&ip_rules_arc), Arc::clone(&blocked_counter))
-        }))
-        .layer(from_fn(move |req, next| {
-            require_auth(req, next, Arc::clone(&auth_cfg))
-        }))
-        // WHY REDANDAT?
-        // .layer(ServiceBuilder::new()
-        //     .layer(HandleErrorLayer::new(|_: BoxError| async {StatusCode::SERVICE_UNAVAILABLE}))
-        //     .layer(BufferLayer::new(1024))
-        //     .layer(RateLimitLayer::new(100, Duration::from_secs(1))))
-        .layer(TraceLayer::new_for_http());
+    let app = build_router(state, ip_rules_arc, blocked_counter, auth_cfg);
 
     let record_handle = metrics_exporter_prometheus::PrometheusBuilder::new().install_recorder().expect("Failed to install Prometheus recorder");
         
@@ -378,6 +352,45 @@ async fn main() {
 /// Expands a backend list into a rotation Vec, repeating each URL `weight` times.
 /// With mode=RoundRobin all weights are ignored and each URL appears exactly once.
 /// With mode=WeightedRoundRobin a backend with weight=3 gets 3 slots in the rotation.
+/// Runtime state for one configured route. A route without its own `ip_rules` uses the global ones.
+fn route_state(r: &RouteConfig, global_ip_rules: Option<&IpRulesConfig>, balancing: BalancingMode, dashboard: &SharedDashboard) -> RouteState {
+    RouteState {
+        config: r.clone(),
+        backends: Arc::new(RwLock::new(expand_backends(&r.backends, balancing))),
+        counter: AtomicUsize::new(0),
+        dashboard: Arc::clone(dashboard),
+        ip_rules: r.ip_rules.as_ref().or(global_ip_rules).map(IpRules::from_config),
+    }
+}
+
+/// The proxy's middleware stack. Layers wrap from the bottom up, so the last
+/// `.layer` is the first to see a request.
+fn build_router(
+    state: SharedState,
+    ip_rules: Arc<ArcSwap<Option<IpRules>>>,
+    blocked: Arc<AtomicU64>,
+    auth_cfg: Arc<Option<AuthConfig>>,
+) -> Router {
+    Router::new()
+        .fallback(proxy_request)
+        .with_state(state)
+        .layer(from_fn(move |req, next| {
+            check_and_inject_request_id(req, next)
+        }))
+        .layer(from_fn(move |req, next| {
+            ip_filter(req, next, Arc::clone(&ip_rules), Arc::clone(&blocked))
+        }))
+        .layer(from_fn(move |req, next| {
+            require_auth(req, next, Arc::clone(&auth_cfg))
+        }))
+        // WHY REDANDAT?
+        // .layer(ServiceBuilder::new()
+        //     .layer(HandleErrorLayer::new(|_: BoxError| async {StatusCode::SERVICE_UNAVAILABLE}))
+        //     .layer(BufferLayer::new(1024))
+        //     .layer(RateLimitLayer::new(100, Duration::from_secs(1))))
+        .layer(TraceLayer::new_for_http())
+}
+
 pub fn expand_backends(backends: &[BackendConfig], mode: BalancingMode) -> Vec<String> {
     match mode {
         BalancingMode::RoundRobin | BalancingMode::LeastConnections | BalancingMode::IpHash => {
