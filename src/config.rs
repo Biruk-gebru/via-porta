@@ -182,17 +182,17 @@ impl Config {
                             std::thread::sleep(std::time::Duration::from_millis(100));
                             let content = match fs::read_to_string(&path_clone) {
                                 Ok(c) => c,
-                                Err(e) => { eprintln!("Failed to read config: {}", e); return; }
+                                Err(e) => { tracing::warn!("config reload: failed to read config: {}", e); return; }
                             };
                             let config: Config = match serde_yaml::from_str(&content) {
                                 Ok(c) => c,
-                                Err(e) => { eprintln!("Failed to parse config: {}", e); return; }
+                                Err(e) => { tracing::warn!("config reload: failed to parse config, keeping the old one: {}", e); return; }
                             };
                             let _ = sender_clone.blocking_send(BackendUpdate { backends: config.backends, routes: Some(config.routes) });
                             ip_rules_arc.store(Arc::new(config.ip_rules.as_ref().map(IpRules::from_config)));
                         }
                     },
-                    Err(e) => eprintln!("Error watching file: {:?}", e),
+                    Err(e) => tracing::warn!("config reload: error watching file: {:?}", e),
                 }
             }).expect("Failed to create watcher");
 

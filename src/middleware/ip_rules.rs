@@ -18,7 +18,7 @@ pub fn parse_cidrs(cidrs: &[String]) -> Vec<IpNetwork> {
     cidrs.iter()
         .filter_map(|s| {
             s.parse::<IpNetwork>()
-            .map_err(|e| eprintln!("Bad CIDR '{}': {}", s, e))
+            .map_err(|e| tracing::warn!("Bad CIDR '{}': {}", s, e))
             .ok()
         })
         .collect()
