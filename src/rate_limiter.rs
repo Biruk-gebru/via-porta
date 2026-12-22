@@ -2,6 +2,13 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use dashmap::DashMap;
+use std::sync::Arc;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+use crate::proxy::resolve_client_ip;
 
 /// Sliding window of request timestamps for a single IP.
 pub struct RateBucket {
@@ -60,6 +67,19 @@ impl RateLimiter {
             !bucket.timestamps.is_empty()
         });
     }
+}
+
+/// Middleware that refuses a client over its per-IP limit with 429. It runs right after
+/// the IP filter and before auth, so a flood is turned away before any token is checked.
+pub async fn rate_limit(request: Request, next: Next, limiter: Option<Arc<RateLimiter>>) -> Response {
+    if let Some(limiter) = &limiter {
+        if let Some(ip) = resolve_client_ip(request.headers(), request.extensions()) {
+            if !limiter.check_and_record(ip) {
+                return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
+            }
+        }
+    }
+    next.run(request).await
 }
 
 #[cfg(test)]

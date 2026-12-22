@@ -90,15 +90,6 @@ pub async fn proxy_request(State(state): State<SharedState>, request: AxumReques
     let client_ip_addr = resolve_client_ip(&headers, &parts.extensions);
     let client_ip = client_ip_addr.map(|ip| ip.to_string()).unwrap_or_default();
 
-    // Per-IP rate limit
-    if let Some(limiter) = &state.rate_limiter {
-        if let Some(ip_addr) = client_ip_addr {
-            if !limiter.check_and_record(ip_addr) {
-                return (StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded").into_response();
-            }
-        }
-    }
-
     // Traffic splitting: weighted random group selection if split is configured,
     // otherwise standard load balancing.
     let available_backend: String = if let Some(split_groups) = &route.config.split {
@@ -311,7 +302,6 @@ mod tests {
             client: reqwest::Client::new(),
             global_dashboard: dashboard,
             balancing: BalancingMode::RoundRobin,
-            rate_limiter: None,
             max_body_bytes: None,
             log_tx: None,
             failure_threshold,

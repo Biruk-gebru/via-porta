@@ -18,15 +18,13 @@ use crate::middleware::ip_rules::{ip_filter, IpRules};
 use crate::middleware::auth::require_auth;
 use crate::config::{AuthConfig, Config, BackendConfig, BalancingMode, RouteConfig, LogRecord};
 use crate::dashboard::{BackendInfo, CircuitState, DashboardState, SharedDashboard};
-use crate::rate_limiter::RateLimiter;
+use crate::rate_limiter::{rate_limit, RateLimiter};
 use crate::middleware::request_id::check_and_inject_request_id;
 use crate::admin::{AdminState, admin_router};
 use axum::Router;
 use axum::routing::get;
 use axum::middleware::from_fn;
-use axum::error_handling::HandleErrorLayer;
 use reqwest::Client;
-use reqwest::StatusCode;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize};
@@ -34,10 +32,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
 use tower_http::trace::TraceLayer;
 use std::time::Duration;
-use tower::limit::RateLimitLayer;
-use tower::ServiceBuilder;
-use tower::buffer::BufferLayer;
-use tower::BoxError;
 use axum_server::tls_rustls::RustlsConfig;
 use arc_swap::ArcSwap;
 
@@ -171,7 +165,6 @@ async fn main() {
             },
         global_dashboard: Arc::clone(&dashboard),
         balancing: config_data.balancing,
-        rate_limiter: rate_limiter.clone(),
         max_body_bytes,
         log_tx: Some(log_tx),
         failure_threshold: config_data.circuit_breaker.failure_threshold,
@@ -187,7 +180,7 @@ async fn main() {
     );
 
     // Purge stale IP rate-limit entries every 60s
-    if let Some(limiter_arc) = rate_limiter {
+    if let Some(limiter_arc) = rate_limiter.clone() {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -291,7 +284,7 @@ async fn main() {
         Arc::clone(&dash.blocked_requests)
     };
 
-    let app = build_router(state, ip_rules_arc, blocked_counter, auth_cfg);
+    let app = build_router(state, ip_rules_arc, blocked_counter, rate_limiter, auth_cfg);
 
     let record_handle = metrics_exporter_prometheus::PrometheusBuilder::new().install_recorder().expect("Failed to install Prometheus recorder");
         
@@ -366,26 +359,21 @@ fn build_router(
     state: SharedState,
     ip_rules: Arc<ArcSwap<Option<IpRules>>>,
     blocked: Arc<AtomicU64>,
+    limiter: Option<Arc<RateLimiter>>,
     auth_cfg: Arc<Option<AuthConfig>>,
 ) -> Router {
     let gate_state = Arc::clone(&state);
+    // Runs top to bottom on the way in: trace, IP rules, rate limit, auth, request id,
+    // then the proxy. The cheapest ways to say no come first.
     Router::new()
         .fallback(proxy_request)
         .with_state(state)
-        .layer(from_fn(move |req, next| {
-            check_and_inject_request_id(req, next)
-        }))
+        .layer(from_fn(check_and_inject_request_id))
+        .layer(from_fn(move |req, next| require_auth(req, next, Arc::clone(&auth_cfg))))
+        .layer(from_fn(move |req, next| rate_limit(req, next, limiter.clone())))
         .layer(from_fn(move |req, next| {
             ip_filter(req, next, Arc::clone(&gate_state), Arc::clone(&ip_rules), Arc::clone(&blocked))
         }))
-        .layer(from_fn(move |req, next| {
-            require_auth(req, next, Arc::clone(&auth_cfg))
-        }))
-        // WHY REDANDAT?
-        // .layer(ServiceBuilder::new()
-        //     .layer(HandleErrorLayer::new(|_: BoxError| async {StatusCode::SERVICE_UNAVAILABLE}))
-        //     .layer(BufferLayer::new(1024))
-        //     .layer(RateLimitLayer::new(100, Duration::from_secs(1))))
         .layer(TraceLayer::new_for_http())
 }
 
@@ -440,21 +428,30 @@ mod tests {
         global: Arc<ArcSwap<Option<IpRules>>>,
     }
 
-    /// Builds the gateway the way `main` does: routes via `route_state`, stack via `build_router`.
     fn gateway(routes: &[RouteConfig], global: Option<IpRulesConfig>, max_body_bytes: Option<usize>) -> Gateway {
+        gateway_with(routes, global, max_body_bytes, None, None)
+    }
+
+    /// Builds the gateway the way `main` does: routes via `route_state`, stack via `build_router`.
+    fn gateway_with(
+        routes: &[RouteConfig],
+        global: Option<IpRulesConfig>,
+        max_body_bytes: Option<usize>,
+        rate_limiter: Option<Arc<RateLimiter>>,
+        auth: Option<AuthConfig>,
+    ) -> Gateway {
         let dashboard = DashboardState::for_test(vec![]);
         let state = Arc::new(GateWayState {
             routes: routes.iter().map(|r| route_state(r, BalancingMode::RoundRobin, &dashboard)).collect(),
             client: Client::new(),
             global_dashboard: Arc::clone(&dashboard),
             balancing: BalancingMode::RoundRobin,
-            rate_limiter: None,
             max_body_bytes,
             log_tx: None,
             failure_threshold: 5,
         });
         let global = Arc::new(ArcSwap::from_pointee(global.as_ref().map(IpRules::from_config)));
-        let app = build_router(state, Arc::clone(&global), Arc::new(AtomicU64::new(0)), Arc::new(None));
+        let app = build_router(state, Arc::clone(&global), Arc::new(AtomicU64::new(0)), rate_limiter, Arc::new(auth));
         Gateway { app, global }
     }
 
@@ -491,5 +488,15 @@ mod tests {
         let routes = [route("*", &url, Some(rules(IpRulesMode::Denylist, &["203.0.113.9/32"])))];
         let gw = gateway(&routes, None, Some(10));
         assert_eq!(send(&gw.app, "/upload", Body::from(vec![0u8; 100])).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_rate_limit_answers_before_any_token_is_checked() {
+        let url = ok_backend().await;
+        let auth = AuthConfig { secret: "test-secret".to_string(), required_claims: None, issuer: None };
+        let limiter = Arc::new(RateLimiter::new(1, 60));
+        let gw = gateway_with(&[route("*", &url, None)], None, None, Some(limiter), Some(auth));
+        assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(send(&gw.app, "/x", Body::empty()).await, StatusCode::TOO_MANY_REQUESTS, "token checked before the limit");
     }
 }
